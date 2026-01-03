@@ -1,0 +1,7 @@
+Set,Transaction,LiveNodes
+1,(1000,1500,5),[node_8001,node_8002,node_8003,node_8004,node_8005,node_8006,node_8007,node_8008,node_8009]
+1,(4000,4500,3),[node_8001,node_8002,node_8003,node_8004,node_8005,node_8006,node_8007,node_8008,node_8009]
+1,(7000,7500,2),[node_8001,node_8002,node_8003,node_8004,node_8005,node_8006,node_8007,node_8008,node_8009]
+1,(1000,4000,7),[node_8001,node_8002,node_8003,node_8004,node_8005,node_8006,node_8007,node_8008,node_8009]
+1,(4000,7000,4),[node_8001,node_8002,node_8003,node_8004,node_8005,node_8006,node_8007,node_8008,node_8009]
+1,(1500,7500,3),[node_8001,node_8002,node_8003,node_8004,node_8005,node_8006,node_8007,node_8008,node_8009]

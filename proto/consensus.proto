@@ -1,0 +1,228 @@
+syntax = "proto3";
+
+package distributed_system;
+
+// Empty message for responses that don't need ACKs
+message Empty {}
+
+// Service definitions for Stable Leader Paxos
+service PaxosService {
+    // Client to Leader communication (fire-and-forget)
+    rpc Request(RequestMessage) returns (Empty);
+
+    // Leader to Client communication (fire-and-forget response)
+    rpc Response(ResponseMessage) returns (Empty);
+
+    // Leader to Backup nodes communication (fire-and-forget, no ACKs)
+    rpc Prepare(PrepareMessage) returns (Empty);
+    rpc Promise(PromiseMessage) returns (Empty);
+    rpc Accept(AcceptMessage) returns (Empty);
+    rpc Accepted(AcceptedMessage) returns (Empty);
+    rpc Commit(CommitMessage) returns (Empty);
+    rpc NewView(NewViewMessage) returns (Empty);
+    rpc CatchUp(CatchUpRequest) returns (CatchUpResponse);
+
+    // Client to Server communication (fire-and-forget, no ACKs)
+    rpc DisableNode(DisableNodeMessage) returns (Empty);
+    rpc EnableNode(EnableNodeMessage) returns (Empty);
+    rpc LeaderFailure(LeaderFailureMessage) returns (Empty);
+
+    // Leader heartbeat (fire-and-forget, no ACKs)
+    rpc Heartbeat(HeartbeatMessage) returns (Empty);
+
+    // Checkpointing (bonus feature)
+    rpc Checkpoint(CheckpointMessage) returns (Empty);
+    rpc RequestCheckpoint(CheckpointRequest) returns (CheckpointMessage);
+
+    // Orchestrator to Client
+    rpc StartNextSet(Empty) returns (Empty);
+
+    // Two-Phase Commit (2PC) inter-cluster communication
+    rpc TwoPCPrepare(TwoPCPrepareRequest) returns (TwoPCPrepareResponse);
+    rpc TwoPCCommit(TwoPCCommitRequest) returns (TwoPCCommitResponse);
+    rpc TwoPCAbort(TwoPCAbortRequest) returns (TwoPCAbortResponse);
+
+    // Balance query with lock checking
+    rpc QueryBalance(BalanceQueryRequest) returns (BalanceQueryResponse);
+}
+
+// Consistency levels for transactions
+enum ConsistencyLevel {
+    LINEARIZABLE = 0;     // Writes: Paxos, Reads: leader-local (no consensus needed)
+    EVENTUAL = 1;       // Local execution, async replication (weakest, fastest)
+    CAUSAL = 2;         // Per-client ordering, async Paxos replication
+}
+
+// Basic data types
+message Transaction {
+    string sender_id = 1;
+    string receiver_id = 2;
+    int32 amount = 3;
+}
+
+message BallotNumber {
+    int32 term_id = 1;
+    int32 node_id = 2;
+}
+
+message Result {
+    RequestMessage request = 1;
+    BallotNumber ballot_number = 2;
+    string client_id = 3;
+    string verdict = 4; // "success" or "failure"
+}
+
+// RPC Messages for Client-Leader communication
+message RequestMessage {
+    string client_id = 1;
+    Transaction transaction = 2;
+    int64 timestamp = 3;
+    ConsistencyLevel consistency_level = 4;  // Desired consistency level (default: LINEARIZABLE)
+}
+
+message ResponseMessage {
+    Result result = 1;
+    ConsistencyLevel consistency_level = 2;  // Echo back the consistency level used
+}
+
+// RPC Messages for Paxos protocol (Leader-Backup communication)
+message PrepareMessage {
+    BallotNumber ballot_number = 1;
+}
+
+message AcceptTuple {
+    BallotNumber accept_num = 1;
+    int32 accept_seq = 2;
+    RequestMessage accept_val = 3;
+    string phase = 4;  // 2PC phase: "P" (prepare), "C" (commit), "A" (abort), "" (intra-shard)
+}
+
+message PromiseMessage {
+    BallotNumber ballot_number = 1;
+    repeated AcceptTuple accept_tuples = 2;
+    int32 backup_node_id = 3;
+    int32 checkpoint_sequence = 4;  // Sequence number of latest checkpoint (0 if none)
+}
+
+message AcceptMessage {
+    BallotNumber ballot_number = 1;
+    int32 sequence_number = 2;
+    RequestMessage message = 3;
+    string phase = 4;  // 2PC phase: "P" (prepare), "C" (commit), "A" (abort), "" (intra-shard)
+}
+
+message AcceptedMessage {
+    BallotNumber ballot_number = 1;
+    int32 sequence_number = 2;
+    RequestMessage message = 3;
+    int32 backup_node_id = 4; // Optional field for backup node identification
+    string phase = 5;  // 2PC phase: "P" (prepare), "C" (commit), "A" (abort), "" (intra-shard)
+}
+
+message CommitMessage {
+    BallotNumber ballot_number = 1;
+    int32 sequence_number = 2;
+    RequestMessage message = 3;
+    string phase = 4;  // 2PC/consistency phase: "P", "C", "A", "causal", "eventual", "" (linearizable)
+}
+
+message NewViewMessage {
+    BallotNumber ballot_number = 1;
+    repeated AcceptedMessage accepted_messages = 2; // List of ACCEPTED messages accumulated from (f+1) PROMISE messages
+    int32 checkpoint_sequence = 3;  // Highest checkpoint sequence from promise quorum (0 if none)
+}
+
+// RPC Messages for Client-Server communication
+message DisableNodeMessage {
+    // No payload needed based on schema
+}
+
+// RPC Messages for Client-Server communication
+message EnableNodeMessage {
+    // No payload needed based on schema
+}
+
+message LeaderFailureMessage {
+    // No payload needed based on schema  
+}
+
+// RPC Messages for Leader heartbeat
+message HeartbeatMessage {
+    // No payload needed based on schema
+}
+
+// RPC Messages for node catch-up
+message CatchUpRequest {
+    int32 start_sequence = 1;
+    int32 requester_port = 2;
+}
+
+message CatchUpEntry {
+    int32 sequence_number = 1;
+    RequestMessage message = 2;
+}
+
+message CatchUpResponse {
+    repeated CatchUpEntry entries = 1;
+}
+
+// RPC Messages for checkpointing (bonus feature)
+message CheckpointMessage {
+    int32 sequence_number = 1;  // n: last executed request in checkpoint
+    map<string, int32> account_balances = 2;  // Actual state (simpler than digest)
+    BallotNumber ballot_number = 3;  // Ballot when checkpoint created
+}
+
+message CheckpointRequest {
+    int32 requester_port = 1;
+}
+
+// Two-Phase Commit (2PC) Messages
+message TwoPCPrepareRequest {
+    string transaction_id = 1;
+    Transaction transaction = 2;
+    int32 coordinator_cluster_id = 3;
+    int32 coordinator_port = 4;
+}
+
+message TwoPCPrepareResponse {
+    string transaction_id = 1;
+    bool prepared = 2;
+    string message = 3;  // Success message or failure reason
+}
+
+message TwoPCCommitRequest {
+    string transaction_id = 1;
+    Transaction transaction = 2;
+}
+
+message TwoPCCommitResponse {
+    string transaction_id = 1;
+    bool committed = 2;
+    string message = 3;
+}
+
+message TwoPCAbortRequest {
+    string transaction_id = 1;
+    Transaction transaction = 2;
+}
+
+message TwoPCAbortResponse {
+    string transaction_id = 1;
+    bool aborted = 2;
+    string message = 3;
+}
+
+// Balance Query Messages (supports different consistency levels)
+message BalanceQueryRequest {
+    string account_id = 1;
+    ConsistencyLevel consistency_level = 2;  // Consistency level for the read
+}
+
+message BalanceQueryResponse {
+    string account_id = 1;
+    int32 balance = 2;
+    bool success = 3;
+    string message = 4;
+    ConsistencyLevel consistency_level = 5;  // Echo back consistency level used
+}

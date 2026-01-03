@@ -1,0 +1,7 @@
+.github
+.vscode
+
+/venv/
+
+node_data_*
+client_process.log

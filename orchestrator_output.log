@@ -1,0 +1,28 @@
+Started server node on port 8001 (cluster 1)
+Started server node on port 8002 (cluster 1)
+Started server node on port 8003 (cluster 1)
+Started server node on port 8004 (cluster 2)
+Started server node on port 8005 (cluster 2)
+Started server node on port 8006 (cluster 2)
+Started server node on port 8007 (cluster 3)
+Started server node on port 8008 (cluster 3)
+Started server node on port 8009 (cluster 3)
+Started single client process on port 9001
+
+[Current Set: 1]
+
+Options:
+  n - Continue to next test set
+  x - Jump to specific set
+  l - Print log for a node
+  d - Print datastore for a node
+  s - Print status for a sequence number
+  v - Print NEW-VIEW messages
+  q - Quit
+
+Enter choice: Traceback (most recent call last):
+  File "/Users/hitanshpaliwal/source/acad/cse535/high-performance-paxos/2pc-hpaliwal8/orchestrator.py", line 553, in <module>
+    orch.interactive_menu()
+  File "/Users/hitanshpaliwal/source/acad/cse535/high-performance-paxos/2pc-hpaliwal8/orchestrator.py", line 107, in interactive_menu
+    choice = input("Enter choice: ").strip().lower()
+EOFError: EOF when reading a line
