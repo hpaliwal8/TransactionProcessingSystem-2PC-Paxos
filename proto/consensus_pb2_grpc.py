@@ -40,9 +40,19 @@ class PaxosServiceStub(object):
                 request_serializer=consensus__pb2.RequestMessage.SerializeToString,
                 response_deserializer=consensus__pb2.Empty.FromString,
                 _registered_method=True)
+        self.RequestBatch = channel.unary_unary(
+                '/distributed_system.PaxosService/RequestBatch',
+                request_serializer=consensus__pb2.RequestBatchMessage.SerializeToString,
+                response_deserializer=consensus__pb2.Empty.FromString,
+                _registered_method=True)
         self.Response = channel.unary_unary(
                 '/distributed_system.PaxosService/Response',
                 request_serializer=consensus__pb2.ResponseMessage.SerializeToString,
+                response_deserializer=consensus__pb2.Empty.FromString,
+                _registered_method=True)
+        self.ResponseBatch = channel.unary_unary(
+                '/distributed_system.PaxosService/ResponseBatch',
+                request_serializer=consensus__pb2.ResponseBatchMessage.SerializeToString,
                 response_deserializer=consensus__pb2.Empty.FromString,
                 _registered_method=True)
         self.Prepare = channel.unary_unary(
@@ -68,6 +78,21 @@ class PaxosServiceStub(object):
         self.Commit = channel.unary_unary(
                 '/distributed_system.PaxosService/Commit',
                 request_serializer=consensus__pb2.CommitMessage.SerializeToString,
+                response_deserializer=consensus__pb2.Empty.FromString,
+                _registered_method=True)
+        self.AcceptBatch = channel.unary_unary(
+                '/distributed_system.PaxosService/AcceptBatch',
+                request_serializer=consensus__pb2.AcceptBatchMessage.SerializeToString,
+                response_deserializer=consensus__pb2.Empty.FromString,
+                _registered_method=True)
+        self.AcceptedBatch = channel.unary_unary(
+                '/distributed_system.PaxosService/AcceptedBatch',
+                request_serializer=consensus__pb2.AcceptedBatchMessage.SerializeToString,
+                response_deserializer=consensus__pb2.Empty.FromString,
+                _registered_method=True)
+        self.CommitBatch = channel.unary_unary(
+                '/distributed_system.PaxosService/CommitBatch',
+                request_serializer=consensus__pb2.CommitBatchMessage.SerializeToString,
                 response_deserializer=consensus__pb2.Empty.FromString,
                 _registered_method=True)
         self.NewView = channel.unary_unary(
@@ -148,8 +173,22 @@ class PaxosServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def RequestBatch(self, request, context):
+        """many client requests in one RPC
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def Response(self, request, context):
         """Leader to Client communication (fire-and-forget response)
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ResponseBatch(self, request, context):
+        """many replies in one RPC
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -181,6 +220,26 @@ class PaxosServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def Commit(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def AcceptBatch(self, request, context):
+        """Batched consensus messages: one RPC carries many sequence numbers (the
+        single-message RPCs above stay for re-sends and 2PC decision entries)
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def AcceptedBatch(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CommitBatch(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -278,9 +337,19 @@ def add_PaxosServiceServicer_to_server(servicer, server):
                     request_deserializer=consensus__pb2.RequestMessage.FromString,
                     response_serializer=consensus__pb2.Empty.SerializeToString,
             ),
+            'RequestBatch': grpc.unary_unary_rpc_method_handler(
+                    servicer.RequestBatch,
+                    request_deserializer=consensus__pb2.RequestBatchMessage.FromString,
+                    response_serializer=consensus__pb2.Empty.SerializeToString,
+            ),
             'Response': grpc.unary_unary_rpc_method_handler(
                     servicer.Response,
                     request_deserializer=consensus__pb2.ResponseMessage.FromString,
+                    response_serializer=consensus__pb2.Empty.SerializeToString,
+            ),
+            'ResponseBatch': grpc.unary_unary_rpc_method_handler(
+                    servicer.ResponseBatch,
+                    request_deserializer=consensus__pb2.ResponseBatchMessage.FromString,
                     response_serializer=consensus__pb2.Empty.SerializeToString,
             ),
             'Prepare': grpc.unary_unary_rpc_method_handler(
@@ -306,6 +375,21 @@ def add_PaxosServiceServicer_to_server(servicer, server):
             'Commit': grpc.unary_unary_rpc_method_handler(
                     servicer.Commit,
                     request_deserializer=consensus__pb2.CommitMessage.FromString,
+                    response_serializer=consensus__pb2.Empty.SerializeToString,
+            ),
+            'AcceptBatch': grpc.unary_unary_rpc_method_handler(
+                    servicer.AcceptBatch,
+                    request_deserializer=consensus__pb2.AcceptBatchMessage.FromString,
+                    response_serializer=consensus__pb2.Empty.SerializeToString,
+            ),
+            'AcceptedBatch': grpc.unary_unary_rpc_method_handler(
+                    servicer.AcceptedBatch,
+                    request_deserializer=consensus__pb2.AcceptedBatchMessage.FromString,
+                    response_serializer=consensus__pb2.Empty.SerializeToString,
+            ),
+            'CommitBatch': grpc.unary_unary_rpc_method_handler(
+                    servicer.CommitBatch,
+                    request_deserializer=consensus__pb2.CommitBatchMessage.FromString,
                     response_serializer=consensus__pb2.Empty.SerializeToString,
             ),
             'NewView': grpc.unary_unary_rpc_method_handler(
@@ -413,6 +497,33 @@ class PaxosService(object):
             _registered_method=True)
 
     @staticmethod
+    def RequestBatch(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/distributed_system.PaxosService/RequestBatch',
+            consensus__pb2.RequestBatchMessage.SerializeToString,
+            consensus__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def Response(request,
             target,
             options=(),
@@ -428,6 +539,33 @@ class PaxosService(object):
             target,
             '/distributed_system.PaxosService/Response',
             consensus__pb2.ResponseMessage.SerializeToString,
+            consensus__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ResponseBatch(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/distributed_system.PaxosService/ResponseBatch',
+            consensus__pb2.ResponseBatchMessage.SerializeToString,
             consensus__pb2.Empty.FromString,
             options,
             channel_credentials,
@@ -563,6 +701,87 @@ class PaxosService(object):
             target,
             '/distributed_system.PaxosService/Commit',
             consensus__pb2.CommitMessage.SerializeToString,
+            consensus__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AcceptBatch(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/distributed_system.PaxosService/AcceptBatch',
+            consensus__pb2.AcceptBatchMessage.SerializeToString,
+            consensus__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AcceptedBatch(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/distributed_system.PaxosService/AcceptedBatch',
+            consensus__pb2.AcceptedBatchMessage.SerializeToString,
+            consensus__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CommitBatch(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/distributed_system.PaxosService/CommitBatch',
+            consensus__pb2.CommitBatchMessage.SerializeToString,
             consensus__pb2.Empty.FromString,
             options,
             channel_credentials,

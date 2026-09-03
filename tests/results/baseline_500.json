@@ -1,0 +1,29 @@
+{
+  "label": "baseline_500",
+  "txns": 500,
+  "cross": 0.1,
+  "skew": 0.0,
+  "concurrency": 50,
+  "seed": 1,
+  "responses": 500,
+  "requests": 500,
+  "elapsed_s": 25.434,
+  "wall_s": 25.438,
+  "throughput_tps": 19.7,
+  "throughput_per_cluster_tps": 6.6,
+  "committed": 491,
+  "latency_ms": {
+    "avg": 1598.0,
+    "p50": 993.2,
+    "p95": 4617.6,
+    "p99": 5729.7,
+    "max": 12553.5
+  },
+  "verdicts": {
+    "success": 491,
+    "failure": 8,
+    "aborted": 1
+  },
+  "money_total": 90000,
+  "money_ok": true
+}

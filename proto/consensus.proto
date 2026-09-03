@@ -9,9 +9,11 @@ message Empty {}
 service PaxosService {
     // Client to Leader communication (fire-and-forget)
     rpc Request(RequestMessage) returns (Empty);
+    rpc RequestBatch(RequestBatchMessage) returns (Empty);  // many client requests in one RPC
 
     // Leader to Client communication (fire-and-forget response)
     rpc Response(ResponseMessage) returns (Empty);
+    rpc ResponseBatch(ResponseBatchMessage) returns (Empty);  // many replies in one RPC
 
     // Leader to Backup nodes communication (fire-and-forget, no ACKs)
     rpc Prepare(PrepareMessage) returns (Empty);
@@ -19,6 +21,12 @@ service PaxosService {
     rpc Accept(AcceptMessage) returns (Empty);
     rpc Accepted(AcceptedMessage) returns (Empty);
     rpc Commit(CommitMessage) returns (Empty);
+
+    // Batched consensus messages: one RPC carries many sequence numbers (the
+    // single-message RPCs above stay for re-sends and 2PC decision entries)
+    rpc AcceptBatch(AcceptBatchMessage) returns (Empty);
+    rpc AcceptedBatch(AcceptedBatchMessage) returns (Empty);
+    rpc CommitBatch(CommitBatchMessage) returns (Empty);
     rpc NewView(NewViewMessage) returns (Empty);
     rpc CatchUp(CatchUpRequest) returns (CatchUpResponse);
 
@@ -80,6 +88,14 @@ message RequestMessage {
     ConsistencyLevel consistency_level = 4;  // Desired consistency level (default: LINEARIZABLE)
 }
 
+message RequestBatchMessage {
+    repeated RequestMessage requests = 1;
+}
+
+message ResponseBatchMessage {
+    repeated ResponseMessage responses = 1;
+}
+
 message ResponseMessage {
     Result result = 1;
     ConsistencyLevel consistency_level = 2;  // Echo back the consistency level used
@@ -126,6 +142,22 @@ message CommitMessage {
     string phase = 4;  // 2PC/consistency phase: "P", "C", "A", "causal", "eventual", "" (linearizable)
 }
 
+message AcceptBatchMessage {
+    BallotNumber ballot_number = 1;
+    repeated AcceptMessage accepts = 2;
+}
+
+message AcceptedBatchMessage {
+    BallotNumber ballot_number = 1;
+    int32 backup_node_id = 2;
+    repeated int32 sequence_numbers = 3;  // the leader still holds the proposals
+}
+
+message CommitBatchMessage {
+    BallotNumber ballot_number = 1;
+    repeated CommitMessage commits = 2;
+}
+
 message NewViewMessage {
     BallotNumber ballot_number = 1;
     repeated AcceptedMessage accepted_messages = 2; // List of ACCEPTED messages accumulated from (f+1) PROMISE messages
@@ -148,7 +180,7 @@ message LeaderFailureMessage {
 
 // RPC Messages for Leader heartbeat
 message HeartbeatMessage {
-    // No payload needed based on schema
+    BallotNumber ballot_number = 1;  // Leader's current ballot so stale leaders can be ignored
 }
 
 // RPC Messages for node catch-up
@@ -225,4 +257,5 @@ message BalanceQueryResponse {
     bool success = 3;
     string message = 4;
     ConsistencyLevel consistency_level = 5;  // Echo back consistency level used
+    int32 leader_port = 6;  // Port of the leader that served (or should serve) the read
 }

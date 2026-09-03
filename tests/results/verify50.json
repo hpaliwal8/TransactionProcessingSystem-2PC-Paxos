@@ -1,0 +1,32 @@
+{
+  "label": "verify50",
+  "txns": 2000,
+  "rw": 1.0,
+  "cross": 0.1,
+  "skew": 0.0,
+  "concurrency": 50,
+  "seed": 1,
+  "responses": 2000,
+  "requests": 2000,
+  "elapsed_s": 0.917,
+  "wall_s": 0.923,
+  "throughput_tps": 2181.3,
+  "throughput_per_cluster_tps": 727.1,
+  "committed": 1898,
+  "committed_tps": 2070.0,
+  "latency_ms": {
+    "avg": 21.7,
+    "p50": 18.0,
+    "p95": 46.5,
+    "p99": 57.4,
+    "max": 120.1
+  },
+  "verdicts": {
+    "success": 1898,
+    "failure": 101,
+    "aborted": 1
+  },
+  "money_total": 90000,
+  "money_ok": true,
+  "replica_mismatches": 0
+}

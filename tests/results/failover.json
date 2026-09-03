@@ -1,0 +1,10 @@
+{
+  "offered_rate_tps": 120.0,
+  "submitted": 1097,
+  "succeeded": 1097,
+  "leader_disabled_at_s": 4.01,
+  "service_gap_s": 5.028,
+  "first_commit_after_failure_s": 5.027,
+  "commits_after_failure": 733,
+  "steady_state_gap_p99_s": 0.015
+}

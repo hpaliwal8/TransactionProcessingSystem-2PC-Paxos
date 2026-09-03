@@ -26,7 +26,6 @@ except ImportError:
 
 # Import refactored components
 from storage.postgres_store import PostgreSQLStateStore
-from storage.postgres_store_async import AsyncPostgreSQLStateStore
 from transaction.lock_manager import LockManager
 from transaction.wal_manager import WALManager
 from transaction.coordinator import TwoPhaseCommitCoordinator
@@ -73,13 +72,25 @@ class PaxosNodeData:
         self.accepts_received = {}
         self.accepted_proposals = {}  # seq_num -> (ballot, request, phase)
         self.committed_log = {}  # seq_num -> request
+        self.max_committed_seq = 0  # kept in step with committed_log (avoids O(n) max())
+        self.gap_seen_at = {}  # seq -> when a gap below max_committed_seq was first noticed
+        self.seq_txn_key = {}  # seq -> transaction key (avoids rebuilding it at every stage)
         self.next_sequence_number = 1
         self.last_executed_sequence = 0
         self.executed_sequences = set()
         self.placeholder_sequences = set()
         self.current_set_number = 0
         self.fail_hold_set = None
-        self.leader_timeout = random.uniform(400, 700)  # t in ms
+        # Election timeout (ms). The designated initial leader of each cluster
+        # (n1/n4/n7) starts with a short timeout and everyone else with a long one
+        # so the first election is deterministic; settle_election_timeout() restores
+        # the normal 400-700 ms range once a leader is established.
+        self.is_designated_initial_leader = ClusterConfig.get_leader_port(cluster_id) == port
+        self.election_timeout_settled = False
+        if self.is_designated_initial_leader:
+            self.leader_timeout = 150.0
+        else:
+            self.leader_timeout = random.uniform(1200, 1600)
         self.last_leader_msg = time.time()
         self.election_cooldown = 0.4  # tp in seconds
         self.last_prepare_time = 0
@@ -139,20 +150,28 @@ class PaxosNodeData:
         # Node-specific files
         self.log_file = os.path.join(self.data_dir, f"paxos_node_{port}.log")
         self.state_file = os.path.join(self.data_dir, "paxos_state.json")
-        self.request_log_file = os.path.join(self.data_dir, "request_log.json")
+        self.request_log_file = os.path.join(self.data_dir, "request_log.jsonl")
         self.checkpoint_file = os.path.join(self.data_dir, "checkpoint.json")
 
-        self.request_log = []
-        if os.path.exists(self.request_log_file):
-            try:
-                with open(self.request_log_file, "r") as f:
-                    self.request_log = json.load(f)
-            except Exception:
-                self.request_log = []
+        # Both logs are kept open and block-buffered; they are flushed at most every
+        # LOG_FLUSH_INTERVAL seconds (and immediately on NEW-VIEW events). Rewriting a
+        # growing JSON array per event and reopening the text log per line made logging
+        # the dominant per-transaction cost.
+        self.LOG_FLUSH_INTERVAL = 0.5
+        self.verbose = os.environ.get("PAXOS_VERBOSE", "0") == "1"  # keep [TRACE]/[DEBUG] lines
+        self.timing = os.environ.get("PAXOS_TIMING", "0") == "1"  # log execution stage timings
+        self.timers = defaultdict(float)  # stage -> accumulated seconds
+        self.timer_count = 0
+        self._log_lock = threading.Lock()
+        self._log_fh = open(self.log_file, "a", buffering=1 << 16)
+        self._request_log_fh = open(self.request_log_file, "a", buffering=1 << 16)
+        self._log_last_flush = time.time()
+        self._log_ts_sec = -1
+        self._log_ts_str = ""
 
         # Initialize database connection
         if db_config is None:
-            db_name = ClusterConfig.get_database_name(cluster_id, node_id)
+            db_name = ClusterConfig.get_database_name(ClusterConfig.PORT_TO_NODE[port])
             db_config = {
                 'host': 'localhost',
                 'port': 5432,
@@ -161,19 +180,11 @@ class PaxosNodeData:
                 'password': 'postgres'
             }
 
-        # Initialize async state store
-        self.state_store = AsyncPostgreSQLStateStore(**db_config)
-        # Initialize async connection pool with dedicated event loop
-        import asyncio
-        try:
-            self.event_loop = asyncio.get_event_loop()
-        except RuntimeError:
-            self.event_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self.event_loop)
-        self.event_loop.run_until_complete(self.state_store.initialize())
-        # Lock to serialize access to the event loop from multiple threads
-        self._async_lock = threading.Lock()
-        self.log(f"Connected to async database: {db_config['database']}")
+        # Synchronous pooled store. The execution thread talks to Postgres directly;
+        # psycopg2 releases the GIL while waiting, so there is no event-loop handoff
+        # (which cost about 2 ms per call under load with the asyncpg variant).
+        self.state_store = PostgreSQLStateStore(min_connections=2, max_connections=8, **db_config)
+        self.log(f"Connected to database: {db_config['database']}")
 
         # Initialize transaction management components
         self.lock_manager = LockManager()
@@ -226,6 +237,17 @@ class PaxosNodeData:
         self.pending_2pc_prepare_verdicts = {}
         self.pending_2pc_prepare_lock = threading.Lock()
 
+        # Final PREPARE verdicts on a participant leader, so a duplicate PREPARE
+        # (coordinator retry/multicast) is answered from the real decision.
+        self.twopc_prepare_results = {}  # txn_id -> "success" | "aborted" | "failure"
+        # Coordinator decisions: the first of {participant answer, timeout} wins.
+        self.twopc_decisions = {}  # txn_id -> "C" | "A"
+
+        # Leader-side sequencing state
+        self.seq_lock = threading.Lock()  # Serializes sequence-number assignment
+        self.inflight_requests = set()  # txn_keys sequenced but not yet executed here
+        self.pending_accepts = {}  # seq -> last ACCEPT send time, resent until committed
+
         self.start_time = time.time()
 
     def get_cluster_size(self):
@@ -241,13 +263,31 @@ class PaxosNodeData:
         return (cluster_size // 2) + 1
 
     def log(self, message):
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        log_entry = f"[{timestamp}] [{self.node_id}] {message}\n"
+        if not self.verbose and message.startswith(("[TRACE]", "[DEBUG]")):
+            return
+        now = time.time()
+        if int(now) != self._log_ts_sec:
+            self._log_ts_sec = int(now)
+            self._log_ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{self._log_ts_str}] [{self.node_id}] {message}\n"
+        with self._log_lock:
+            self._log_fh.write(line)
+            self._maybe_flush_logs()
 
-        with open(self.log_file, "a") as f:
-            f.write(log_entry)
+    def _maybe_flush_logs(self, force=False):
+        """Flush both log files if the flush interval elapsed. Caller holds _log_lock."""
+        now = time.time()
+        if force or now - self._log_last_flush >= self.LOG_FLUSH_INTERVAL:
+            self._log_last_flush = now
+            try:
+                self._log_fh.flush()
+                self._request_log_fh.flush()
+            except Exception:
+                pass
 
-        print(f"[{self.node_id}] {message}")
+    def flush_logs(self):
+        with self._log_lock:
+            self._maybe_flush_logs(force=True)
 
     def save_state(self):
         state = {
@@ -283,19 +323,7 @@ class PaxosNodeData:
             self.log(f"Error loading checkpoint: {e}")
         return None
 
-    async def can_execute_transaction(self, transaction):
-        """Check if transaction can be executed (using database)"""
-        try:
-            sender_balance = await self.state_store.get_balance(transaction.sender_id)
-            # If account doesn't exist, it will be initialized to 10
-            if sender_balance is None:
-                sender_balance = 10
-            return sender_balance >= transaction.amount
-        except Exception as e:
-            self.log(f"Error checking transaction feasibility: {e}")
-            return False
-
-    async def execute_transaction(self, transaction, phase="", request=None):
+    def execute_transaction(self, transaction, phase="", request=None):
         try:
             sender_id = int(transaction.sender_id)
             receiver_id = int(transaction.receiver_id)
@@ -308,7 +336,7 @@ class PaxosNodeData:
             if phase == "" or phase in ["causal", "eventual"]:
                 # Normal intra-shard transaction or causal/eventual - execute directly
                 self.log(f"[TRACE] Routing to INTRA-SHARD path for {sender_id}->{receiver_id} (phase='{phase}')")
-                return await self._execute_intra_shard_transaction(sender_id, receiver_id, amount)
+                return self._execute_intra_shard_transaction(sender_id, receiver_id, amount)
 
             elif phase in ["P", "C", "A"]:
                 # 2PC transaction - determine if coordinator or participant
@@ -321,13 +349,13 @@ class PaxosNodeData:
                 if my_cluster == sender_cluster:
                     # This is the coordinator cluster
                     self.log(f"[TRACE] Routing to COORDINATOR path (phase {phase}) for {sender_id}->{receiver_id}")
-                    return await self._execute_2pc_coordinator_phase(
+                    return self._execute_2pc_coordinator_phase(
                         phase, sender_id, receiver_id, amount, transaction, request
                     )
                 elif my_cluster == receiver_cluster:
                     # This is the participant cluster
                     self.log(f"[TRACE] Routing to PARTICIPANT path (phase {phase}) for {sender_id}->{receiver_id}")
-                    return await self._execute_2pc_participant_phase(
+                    return self._execute_2pc_participant_phase(
                         phase, sender_id, receiver_id, amount, transaction, request
                     )
                 else:
@@ -341,382 +369,145 @@ class PaxosNodeData:
             self.log(f"Error executing transaction: {e}")
             return "failure"
 
-    def _run_async(self, coro):
-        with self._async_lock:
-            try:
-                # Use the event loop that initialized the connection pool
-                # This is critical for asyncpg connection pool to work correctly
-                return self.event_loop.run_until_complete(coro)
-            except Exception as e:
-                self.log(f"Error in async runner: {e}")
-                import traceback
-                self.log(f"Traceback: {traceback.format_exc()}")
-                return None
-
     def execute_transaction_sync(self, transaction, phase="", request=None):
-        result = self._run_async(self.execute_transaction(transaction, phase, request))
+        try:
+            result = self.execute_transaction(transaction, phase, request)
+        except Exception as e:
+            self.log(f"Error executing transaction: {e}")
+            result = None
         return result if result is not None else "failure"
 
-    async def _execute_intra_shard_transaction(self, sender_id, receiver_id, amount):
-        """Execute normal intra-shard transaction."""
-        self.log(f"[TRACE] _execute_intra_shard_transaction: {sender_id}->{receiver_id}:{amount}")
+    def _execute_intra_shard_transaction(self, sender_id, receiver_id, amount):
+        """Transfer between two accounts of this cluster as one atomic statement.
 
-        # Get sender balance, initialize to 10 if account doesn't exist
-        sender_balance = await self.state_store.get_balance(sender_id)
-        if sender_balance is None:
-            await self.state_store.create_account(sender_id, 10)
-            sender_balance = 10
-            self.log(f"[TRACE] Created sender account {sender_id} with balance 10")
-
-        # Check if sender has sufficient funds
-        if sender_balance < amount:
-            self.log(f"[TRACE] Intra-shard FAILED: insufficient balance for {sender_id} (has {sender_balance}, needs {amount})")
+        Accounts are pre-initialized by the flush; a missing account is a routing
+        error and fails the transaction instead of being silently created.
+        """
+        if amount < 0:
             return "failure"
+        ok, reason = self.state_store.transfer(sender_id, receiver_id, amount)
+        if ok:
+            self.log(f"[TRACE] Intra-shard SUCCESS: {sender_id}->{receiver_id}:{amount}")
+            return "success"
+        self.log(f"[TRACE] Intra-shard FAILED: {sender_id}->{receiver_id}:{amount} ({reason})")
+        return "failure"
 
-        # Get receiver balance, initialize to 10 if account doesn't exist
-        receiver_balance = await self.state_store.get_balance(receiver_id)
-        if receiver_balance is None:
-            await self.state_store.create_account(receiver_id, 10)
-            receiver_balance = 10
-            self.log(f"[TRACE] Created receiver account {receiver_id} with balance 10")
+    def _execute_2pc_coordinator_phase(self, phase, sender_id, receiver_id, amount, transaction, request=None):
+        """Coordinator-side 2PC phases, run on every replica in sequence order.
 
-        # Update balances in database
-        await self.state_store.update_balance(sender_id, sender_balance - amount)
-        await self.state_store.update_balance(receiver_id, receiver_balance + amount)
-
-        self.log(f"[TRACE] Intra-shard SUCCESS: Updated sender {sender_id}: {sender_balance}->{sender_balance - amount}, receiver {receiver_id}: {receiver_balance}->{receiver_balance + amount}")
-
-        return "success"
-
-    async def _execute_2pc_coordinator_phase(self, phase, sender_id, receiver_id, amount, transaction, request=None):
+        Locks and the WAL before-state are handled by the caller (_execute_entry):
+        PREPARE debits the sender immediately (undone from the WAL on ABORT), COMMIT
+        and ABORT only carry the decision to the participant from the leader.
+        """
         try:
-            self.log(f"[TRACE] _execute_2pc_coordinator_phase: phase={phase}, {sender_id}->{receiver_id}:{amount}")
+            txn_id = self.txn_id_for_request(request) if request is not None else None
+            txn_proto = consensus_pb2.Transaction(
+                sender_id=str(sender_id), receiver_id=str(receiver_id), amount=amount
+            )
 
-            if phase == "P":  # PREPARE phase
-                # SKIP CHECK: Check if sender is locked by a DIFFERENT transaction
-                # Generate deterministic txn_id to check if THIS transaction holds the lock
-                txn_id = None
-                if request:
-                    # Simple deterministic txn_id: client_id + timestamp
-                    txn_id = f"{request.client_id}_{request.timestamp}"
-
-                
-                # coordinator cluster in the prepare phase (e.g., if the record is locked)"
-                # But if THIS transaction holds the lock, allow it to proceed
-                if self.lock_manager.is_locked(sender_id):
-                    if txn_id and self.lock_manager.is_locked_by(sender_id, txn_id):
-                        # This transaction holds the lock - OK to proceed
-                        self.log(f"[TRACE] 2PC Coordinator PREPARE: sender {sender_id} locked by THIS transaction {txn_id}, proceeding")
-                    else:
-                        # Locked by a different transaction - SKIP
-                        lock_holder = self.lock_manager.get_lock_holder(sender_id)
-                        self.log(f"[SKIP] 2PC Coordinator PREPARE skipped: sender {sender_id} is locked by another transaction ({lock_holder})")
-                        return "skip"
-
-                # All replicas: Read sender balance (but DON'T deduct yet - that happens in COMMIT)
-                # PREPARE phase only validates and locks, actual state change is in COMMIT
-                self.log(f"[TRACE] Coordinator PREPARE: Reading sender {sender_id}")
-                sender_balance = await self.state_store.get_balance(sender_id)
+            if phase == "P":
+                sender_balance = self.state_store.get_balance(sender_id)
                 if sender_balance is None or sender_balance < amount:
-                    # INSUFFICIENT BALANCE: This is a FAILED transaction, not a skip
-                    # Transaction has been executed and found to fail due to business logic
-                    # Return failure so client receives proper response (don't retry)
-                    self.log(f"[FAILED] 2PC Coordinator PREPARE failed: insufficient balance for {sender_id}->{receiver_id}:{amount} (has {sender_balance}, needs {amount})")
+                    self.log(
+                        f"[FAILED] 2PC Coordinator PREPARE: insufficient balance for "
+                        f"{sender_id}->{receiver_id}:{amount} (has {sender_balance})"
+                    )
                     return "failure"
+                self.state_store.update_balance(sender_id, sender_balance - amount)
+                self.log(
+                    f"2PC Coordinator PREPARE: debited {amount} from {sender_id} "
+                    f"({sender_balance}->{sender_balance - amount})"
+                )
 
-                # NOTE: We do NOT deduct from sender here. The deduction happens in COMMIT phase.
-                # This ensures that if participant rejects PREPARE, no state change has occurred
-                # on any replica (leader or backup), so no rollback is needed.
-                self.log(f"[TRACE] Coordinator PREPARE: Validated sender {sender_id} has sufficient balance ({sender_balance} >= {amount})")
-
-                # ACQUIRE LOCK on sender account A to prevent concurrent transactions
-                # This lock will be released in COMMIT or ABORT phase
-                if txn_id:
-                    lock_acquired = self.lock_manager.try_acquire_locks([sender_id], txn_id, timeout_ms=100)
-                    if lock_acquired:
-                        self.log(f"[TRACE] Coordinator PREPARE: Locked sender {sender_id} for txn {txn_id}")
-                    else:
-                        # Failed to acquire lock (race condition with another txn)
-                        self.log(f"[SKIP] Coordinator PREPARE: Failed to lock sender {sender_id} for txn {txn_id}")
-                        return "skip"
-
-                # LEADER ONLY: Send PREPARE to participant and WAIT for response
-                # CRITICAL: Must wait before committing via Paxos!
-                if self.is_leader:
-                    try:
-                        # Prepare task metadata
-                        participant_cluster = ClusterConfig.get_participant_cluster(sender_id, receiver_id)
-                        coordinator_cluster = ClusterConfig.get_cluster_for_account(sender_id)
-                        participant_port = ClusterConfig.get_leader_port(participant_cluster)
-
-                        # Create transaction protobuf
-                        txn_proto = consensus_pb2.Transaction(
-                            sender_id=str(sender_id),
-                            receiver_id=str(receiver_id),
-                            amount=amount
-                        )
-
-                        # Generate deterministic transaction ID using original request info
-                        # Simple: client_id + timestamp (no hash needed)
-                        if request and hasattr(request, 'client_id') and hasattr(request, 'timestamp'):
-                            txn_id = f"{request.client_id}_{request.timestamp}"
-                            self.log(f"[TRACE] Generated txn_id: {txn_id}")
-                        else:
-                            # Fallback (should not happen)
-                            txn_id = f"fallback_{sender_id}_{receiver_id}_{amount}_{int(time.time()*1000)}"
-                            self.log(f"[WARN] Generated fallback txn_id: {txn_id}")
-
-                        # Create PREPARE request
-                        prepare_request = consensus_pb2.TwoPCPrepareRequest(
-                            transaction_id=txn_id,
-                            transaction=txn_proto,
-                            coordinator_cluster_id=coordinator_cluster,
-                            coordinator_port=self.port
-                        )
-
-                        # Send PREPARE asynchronously (FIRE-AND-FORGET with timer)
-                        # Timer will trigger ABORT on timeout, response callback will queue COMMIT on success
-                        self.log(f"[2PC ASYNC] Sending PREPARE to participant {participant_port} (fire-and-forget)")
-                        self._send_prepare_async(
-                            participant_cluster, participant_port, prepare_request,
-                            txn_id, txn_proto, timeout_seconds=5.0,
-                            original_client_id=request.client_id if request else None,
-                            original_timestamp=request.timestamp if request else None
-                        )
-                        # Don't wait for response - timer/callback will handle COMMIT or ABORT
-                        # Return special verdict to defer client response until COMMIT/ABORT phase
-                        self.log(f"[2PC ASYNC] PREPARE queued, deferring response to COMMIT/ABORT phase")
-
-                    except Exception as e:
-                        self.log(f"[2PC ERROR] Error queuing PREPARE: {e}")
-                        return "aborted"
-
-                # Return special verdict to indicate response should be deferred
-                # Client will get response when COMMIT or ABORT phase completes
+                if self.is_leader and txn_id:
+                    participant_cluster = ClusterConfig.get_participant_cluster(sender_id, receiver_id)
+                    participant_port = ClusterConfig.get_leader_port(participant_cluster)
+                    prepare_request = consensus_pb2.TwoPCPrepareRequest(
+                        transaction_id=txn_id,
+                        transaction=txn_proto,
+                        coordinator_cluster_id=self.cluster_id,
+                        coordinator_port=self.port,
+                    )
+                    self._send_prepare_async(
+                        participant_cluster, participant_port, prepare_request,
+                        txn_id, txn_proto,
+                        original_client_id=request.client_id,
+                        original_timestamp=request.timestamp,
+                    )
+                    self.log(f"[2PC] PREPARE sent to cluster {participant_cluster} for {txn_id}; client reply deferred")
+                # The client reply is sent when the COMMIT/ABORT entry executes
                 return "2pc_pending"
 
-            elif phase == "C":  # COMMIT phase
-                # All replicas: NOW we deduct from sender (was deferred from PREPARE)
-                # This ensures all replicas apply the same state change
-                self.log(f"[TRACE] Coordinator COMMIT: Deducting {amount} from sender {sender_id}")
-                sender_balance = await self.state_store.get_balance(sender_id)
-                if sender_balance is not None and sender_balance >= amount:
-                    new_balance = sender_balance - amount
-                    await self.state_store.update_balance(sender_id, new_balance)
-                    self.log(f"[TRACE] Coordinator COMMIT: Deducted {amount} from SENDER {sender_id}, {sender_balance}->{new_balance}")
-                else:
-                    # This shouldn't happen if PREPARE validated correctly
-                    self.log(f"[WARN] Coordinator COMMIT: Insufficient balance for {sender_id} (has {sender_balance}, needs {amount})")
-
-                self.log(f"2PC Coordinator COMMIT: Transaction committed for {sender_id}->{receiver_id}:{amount}")
-
-                # Extract txn_id from client_id for lock release
-                txn_id = None
-                if request and hasattr(request, 'client_id') and request.client_id.startswith("2PC_COMMIT_"):
-                    txn_id = request.client_id[len("2PC_COMMIT_"):]
-
-                # RELEASE LOCK on sender account A (was acquired in PREPARE phase)
-                if txn_id:
-                    self.lock_manager.release_locks([sender_id], txn_id)
-                    self.log(f"[TRACE] Coordinator COMMIT: Released lock on sender {sender_id} for txn {txn_id}")
-
-                # LEADER ONLY: Queue task for 2PC worker to send COMMIT RPC with retries
-                if self.is_leader:
-                    try:
-                        participant_cluster = ClusterConfig.get_participant_cluster(sender_id, receiver_id)
-                        participant_port = ClusterConfig.get_leader_port(participant_cluster)
-
-                        txn_proto = consensus_pb2.Transaction(
-                            sender_id=str(sender_id),
-                            receiver_id=str(receiver_id),
-                            amount=amount
-                        )
-
-                        # Extract txn_id from client_id (format: 2PC_COMMIT_{txn_id})
-                        # The txn_id was embedded when the COMMIT request was queued
-                        if request and hasattr(request, 'client_id') and request.client_id.startswith("2PC_COMMIT_"):
-                            txn_id = request.client_id[len("2PC_COMMIT_"):]
-                            self.log(f"[TRACE] COMMIT phase: Extracted txn_id={txn_id} from client_id")
-                        else:
-                            # Fallback - should not happen
-                            txn_id = f"fallback_commit_{sender_id}_{receiver_id}_{amount}_{int(time.time()*1000)}"
-                            self.log(f"[WARN] COMMIT phase: Generated fallback txn_id (client_id={request.client_id if request else 'None'})")
-
-                        # Direct fire COMMIT (NON-BLOCKING) - no queue
-                        commit_request = consensus_pb2.TwoPCCommitRequest(
-                            transaction_id=txn_id,
-                            transaction=txn_proto
-                        )
-                        self._fire_commit_to_participant(
-                            txn_id=txn_id,
-                            participant_port=participant_port,
-                            commit_request=commit_request
-                        )
-                        self.log(f"[ASYNC 2PC] Fired COMMIT for {sender_id}->{receiver_id} (txn_id={txn_id})")
-
-                    except Exception as e:
-                        self.log(f"2PC Coordinator: Error firing COMMIT: {e}")
-
+            elif phase == "C":
+                self.log(f"2PC Coordinator COMMIT: {sender_id}->{receiver_id}:{amount} committed (txn {txn_id})")
+                if self.is_leader and txn_id:
+                    participant_cluster = ClusterConfig.get_participant_cluster(sender_id, receiver_id)
+                    self._fire_commit_to_participant(
+                        txn_id=txn_id,
+                        participant_port=ClusterConfig.get_leader_port(participant_cluster),
+                        commit_request=consensus_pb2.TwoPCCommitRequest(
+                            transaction_id=txn_id, transaction=txn_proto
+                        ),
+                    )
                 return "success"
 
-            elif phase == "A":  # ABORT phase
-                # No rollback needed - deduction is deferred to COMMIT phase
-                # If we reach ABORT, PREPARE never deducted from sender, so nothing to rollback
-                self.log(f"2PC Coordinator ABORT: Transaction aborted for {sender_id}->{receiver_id}:{amount} (no rollback needed)")
-
-                # Extract txn_id from client_id for lock release
-                txn_id = None
-                if request and hasattr(request, 'client_id') and request.client_id.startswith("2PC_ABORT_"):
-                    txn_id = request.client_id[len("2PC_ABORT_"):]
-
-                # RELEASE LOCK on sender account A (was acquired in PREPARE phase)
-                if txn_id:
-                    self.lock_manager.release_locks([sender_id], txn_id)
-                    self.log(f"[TRACE] Coordinator ABORT: Released lock on sender {sender_id} for txn {txn_id}")
-
-                # LEADER ONLY: Direct fire ABORT RPC (no queue)
-                if self.is_leader:
-                    try:
-                        participant_cluster = ClusterConfig.get_participant_cluster(sender_id, receiver_id)
-                        participant_port = ClusterConfig.get_leader_port(participant_cluster)
-
-                        txn_proto = consensus_pb2.Transaction(
-                            sender_id=str(sender_id),
-                            receiver_id=str(receiver_id),
-                            amount=amount
-                        )
-
-                        # Extract txn_id from client_id (format: 2PC_ABORT_{txn_id})
-                        # The txn_id was embedded when the ABORT request was queued
-                        if request and hasattr(request, 'client_id') and request.client_id.startswith("2PC_ABORT_"):
-                            txn_id = request.client_id[len("2PC_ABORT_"):]
-                            self.log(f"[TRACE] ABORT phase: Extracted txn_id={txn_id} from client_id")
-                        else:
-                            # Fallback - should not happen
-                            txn_id = f"fallback_abort_{sender_id}_{receiver_id}_{amount}_{int(time.time()*1000)}"
-                            self.log(f"[WARN] ABORT phase: Generated fallback txn_id (client_id={request.client_id if request else 'None'})")
-
-                        # Direct fire ABORT (NON-BLOCKING) - no queue
-                        abort_request = consensus_pb2.TwoPCAbortRequest(
-                            transaction_id=txn_id,
-                            transaction=txn_proto
-                        )
-                        self._fire_abort_to_participant(
-                            txn_id=txn_id,
-                            participant_port=participant_port,
-                            abort_request=abort_request
-                        )
-                        self.log(f"[ASYNC 2PC] Fired ABORT for {sender_id}->{receiver_id} (txn_id={txn_id})")
-
-                    except Exception as e:
-                        self.log(f"2PC Coordinator: Error firing ABORT: {e}")
-
+            elif phase == "A":
+                self.log(f"2PC Coordinator ABORT: {sender_id}->{receiver_id}:{amount} aborted (txn {txn_id})")
+                if self.is_leader and txn_id:
+                    participant_cluster = ClusterConfig.get_participant_cluster(sender_id, receiver_id)
+                    self._fire_abort_to_participant(
+                        txn_id=txn_id,
+                        participant_port=ClusterConfig.get_leader_port(participant_cluster),
+                        abort_request=consensus_pb2.TwoPCAbortRequest(
+                            transaction_id=txn_id, transaction=txn_proto
+                        ),
+                    )
                 return "aborted"
 
-            else:
-                self.log(f"Unknown coordinator phase: {phase}")
-                return "failure"
+            self.log(f"Unknown coordinator phase: {phase}")
+            return "failure"
 
         except Exception as e:
             self.log(f"Error in coordinator phase {phase}: {e}")
             return "failure"
 
-    async def _execute_2pc_participant_phase(self, phase, sender_id, receiver_id, amount, transaction, request=None):
+    def _execute_2pc_participant_phase(self, phase, sender_id, receiver_id, amount, transaction, request=None):
+        """Participant-side 2PC phases, run on every replica in sequence order.
+
+        PREPARE credits the receiver (its before-state is in the WAL); COMMIT keeps it
+        and ABORT is undone from the WAL by the caller. Locks are handled by the caller.
+        """
         try:
-            self.log(f"[TRACE] _execute_2pc_participant_phase: phase={phase}, {sender_id}->{receiver_id}:{amount}")
+            client_id = request.client_id if request is not None else ""
+            txn_id = self.txn_id_for_request(request) if request is not None else None
 
-            if phase == "P":  # PREPARE phase
-                # Extract txn_id from client_id (format: "2PC_PREPARE_{txn_id}")
-                # This ensures leader and all backups use the SAME txn_id for locking
-                txn_id = None
-                if request and request.client_id.startswith("2PC_PREPARE_"):
-                    txn_id = request.client_id[len("2PC_PREPARE_"):]
-                    self.log(f"[TRACE] Participant PREPARE: extracted txn_id={txn_id} from client_id")
-
-                # Try to acquire lock on receiver during Paxos execution
-                # This ensures consistent lock state across leader and all backups
-                if txn_id:
-                    lock_acquired = self.lock_manager.try_acquire_locks([receiver_id], txn_id)
-                    if not lock_acquired:
-                        # Locked by a different transaction - ABORT
-                        lock_holder = self.lock_manager.get_lock_holder(receiver_id)
-                        self.log(f"[ABORT] 2PC Participant PREPARE: receiver {receiver_id} locked by another transaction ({lock_holder}), aborting")
-                        return "aborted"
-                    self.log(f"[LOCK] Participant PREPARE: acquired lock on receiver {receiver_id} for txn_id={txn_id}")
-                else:
-                    # Fallback: check if receiver is locked (shouldn't happen normally)
-                    if self.lock_manager.is_locked(receiver_id):
-                        lock_holder = self.lock_manager.get_lock_holder(receiver_id)
-                        self.log(f"[ABORT] 2PC Participant PREPARE: receiver {receiver_id} locked by {lock_holder}, no txn_id available")
-                        return "aborted"
-
-                # All replicas: Add to receiver locally
-                self.log(f"[TRACE] Participant PREPARE: Reading receiver {receiver_id}")
-                receiver_balance = await self.state_store.get_balance(receiver_id)
+            if phase == "P":
+                if not txn_id or not client_id.startswith("2PC_PREPARE_"):
+                    # A cross-shard transaction can only reach the participant through
+                    # the coordinator's PREPARE; anything else was misrouted.
+                    self.log(f"[ERROR] Participant PREPARE without 2PC context (client_id={client_id}); refusing")
+                    return "failure"
+                receiver_balance = self.state_store.get_balance(receiver_id)
                 if receiver_balance is None:
-                    # Account doesn't exist, initialize to 0
-                    await self.state_store.create_account(receiver_id, 0)
-                    receiver_balance = 0
-                    self.log(f"[TRACE] Participant PREPARE: Created receiver {receiver_id} with balance 0")
-
-                new_balance = receiver_balance + amount
-                await self.state_store.update_balance(receiver_id, new_balance)
-                self.log(f"[TRACE] Participant PREPARE: Added {amount} to RECEIVER {receiver_id}, {receiver_balance}->{new_balance}")
-                self.log(f"2PC Participant PREPARE: Added {amount} to {receiver_id}, new balance={new_balance}")
+                    self.log(f"[ABORT] 2PC Participant PREPARE: receiver {receiver_id} not found in this shard")
+                    return "aborted"
+                self.state_store.update_balance(receiver_id, receiver_balance + amount)
+                self.log(
+                    f"2PC Participant PREPARE: credited {amount} to {receiver_id} "
+                    f"({receiver_balance}->{receiver_balance + amount}), txn {txn_id}"
+                )
                 return "success"
 
-            elif phase == "C":  # COMMIT phase
-                # All replicas: Release locks and commit WAL (if managed per-replica)
-                # Release the lock acquired during PREPARE phase
-                # Extract txn_id from request (if available) for lock release
-                if request and request.client_id.startswith("2PC_COMMIT_"):
-                    txn_id = request.client_id[len("2PC_COMMIT_"):]
-                    # The txn_id might be the original client_id, not the hash-based one
-                    # Try to release using both possible formats
-                    self.lock_manager.release_all_transaction_locks(txn_id)
-                    self.log(f"[LOCK] Released participant lock for txn_id={txn_id}")
-
-                self.log(f"[TRACE] Participant COMMIT: Transaction committed for {sender_id}->{receiver_id}:{amount}")
-                self.log(f"2PC Participant COMMIT: Transaction committed for {sender_id}->{receiver_id}:{amount}")
+            elif phase == "C":
+                self.log(f"2PC Participant COMMIT: {sender_id}->{receiver_id}:{amount} committed (txn {txn_id})")
                 return "success"
 
-            elif phase == "A":  # ABORT phase
-                # Check if this transaction actually acquired locks during PREPARE
-                # If no locks held, PREPARE failed before modifying state - skip rollback
-                txn_id = None
-                prepare_succeeded = False
-
-                if request and request.client_id.startswith("2PC_ABORT_"):
-                    txn_id = request.client_id[len("2PC_ABORT_"):]
-                    # Check if this transaction holds the lock on receiver
-                    # This indicates PREPARE succeeded and modified state
-                    locks_held = self.lock_manager.get_transaction_locks(txn_id)
-                    prepare_succeeded = receiver_id in locks_held
-
-                    if prepare_succeeded:
-                        self.lock_manager.release_all_transaction_locks(txn_id)
-                        self.log(f"[LOCK] Released participant lock for txn_id={txn_id} (ABORT)")
-                    else:
-                        self.log(f"[TRACE] Participant ABORT: No lock held by txn_id={txn_id}, PREPARE failed before state change")
-
-                # Only rollback if PREPARE succeeded (i.e., we actually added to receiver)
-                if prepare_succeeded:
-                    self.log(f"[TRACE] Participant ABORT: Reading receiver {receiver_id} for rollback")
-                    receiver_balance = await self.state_store.get_balance(receiver_id)
-                    if receiver_balance is not None and receiver_balance >= amount:
-                        new_balance = receiver_balance - amount  # Subtract back the amount
-                        await self.state_store.update_balance(receiver_id, new_balance)
-                        self.log(f"[TRACE] Participant ABORT: Rolled back {amount} from RECEIVER {receiver_id}, {receiver_balance}->{new_balance}")
-                        self.log(f"2PC Participant ABORT: Rolled back {amount} from {receiver_id}, new balance={new_balance}")
-                    else:
-                        self.log(f"[WARN] Participant ABORT: Receiver {receiver_id} not found or insufficient balance, cannot rollback")
-                else:
-                    self.log(f"2PC Participant ABORT: No rollback needed (PREPARE failed), txn_id={txn_id}")
+            elif phase == "A":
+                self.log(f"2PC Participant ABORT: {sender_id}->{receiver_id}:{amount} aborted (txn {txn_id}); WAL undo by caller")
                 return "aborted"
 
-            else:
-                self.log(f"Unknown participant phase: {phase}")
-                return "failure"
+            self.log(f"Unknown participant phase: {phase}")
+            return "failure"
 
         except Exception as e:
             self.log(f"Error in participant phase {phase}: {e}")
@@ -724,6 +515,30 @@ class PaxosNodeData:
 
     def _reset_leader_timer(self):
         self.last_leader_msg = time.time()
+
+    def note_committed(self, seq):
+        if seq > self.max_committed_seq:
+            self.max_committed_seq = seq
+
+    def settle_election_timeout(self):
+        """Switch from the startup timeouts to the normal 400-700 ms range."""
+        if not self.election_timeout_settled:
+            self.election_timeout_settled = True
+            self.leader_timeout = random.uniform(400, 700)
+
+    @staticmethod
+    def txn_id_for_request(request):
+        """Deterministic transaction id shared by every replica and both clusters.
+
+        Client requests use "<client_id>_<timestamp>"; the 2PC phase entries carry
+        the same id inside their client_id ("2PC_PREPARE_<id>", "2PC_COMMIT_<id>",
+        "2PC_ABORT_<id>").
+        """
+        client_id = getattr(request, "client_id", "") or ""
+        for prefix in ("2PC_PREPARE_", "2PC_COMMIT_", "2PC_ABORT_"):
+            if client_id.startswith(prefix):
+                return client_id[len(prefix):]
+        return f"{client_id}_{getattr(request, 'timestamp', 0)}"
 
     def get_current_leader_port(self):
         """Get the current known leader port for this cluster."""
@@ -744,7 +559,7 @@ class PaxosNodeData:
         try:
             channel = grpc.insecure_channel(f"localhost:{port}")
             stub = consensus_pb2_grpc.PaxosServiceStub(channel)
-            response = stub.TwoPCPrepare(prepare_request, timeout=0.5)
+            response = stub.TwoPCPrepare(prepare_request, timeout=6.0)
             channel.close()
 
             if response.prepared:
@@ -783,7 +598,7 @@ class PaxosNodeData:
         try:
             channel = grpc.insecure_channel(f"localhost:{port}")
             stub = consensus_pb2_grpc.PaxosServiceStub(channel)
-            response = stub.TwoPCCommit(commit_request, timeout=0.5)
+            response = stub.TwoPCCommit(commit_request, timeout=2.0)
             channel.close()
 
             if response.committed:
@@ -818,309 +633,232 @@ class PaxosNodeData:
         self.log("Multicast COMMIT: All participant nodes failed")
         return None
 
-    def _prepare_timeout_handler(self, txn_id, txn_proto):
-        self.log(f"[TIMEOUT] PREPARE timeout for transaction {txn_id} - initiating ABORT")
+    MAX_2PC_DECISION_RETRIES = 5
 
+    def _decide_2pc(self, txn_id, decision):
+        """Record the coordinator's first decision for a transaction; later callers get False.
+
+        The participant's answer and the PREPARE timeout race; whichever comes first
+        decides, and the loser is ignored so exactly one COMMIT or ABORT is sequenced.
+        """
         with self.twopc_lock:
-            # Remove from unified 2PC state
-            if txn_id in self.twopc_state:
-                del self.twopc_state[txn_id]
+            if txn_id in self.twopc_decisions:
+                return False
+            self.twopc_decisions[txn_id] = decision
+            return True
 
-        # Queue ABORT phase into Paxos to rollback sender's deduction
+    def _prepare_timeout_handler(self, txn_id, txn_proto, ts=None):
+        if not self._decide_2pc(txn_id, "A"):
+            return  # the participant's answer arrived first
+        with self.twopc_lock:
+            self.twopc_state.pop(txn_id, None)
+        self.log(f"[TIMEOUT] PREPARE timeout for transaction {txn_id} - initiating ABORT")
         abort_request = consensus_pb2.RequestMessage(
             client_id=f"2PC_ABORT_{txn_id}",
             transaction=txn_proto,
-            timestamp=int(time.time() * 1000)
+            timestamp=ts or int(time.time() * 1000),
         )
-        # Directly inject ABORT into leader processing (bypass queue)
         self.paxos_node._inject_2pc_request_directly(abort_request)
-        self.log(f"[TIMEOUT] Directly injected ABORT for transaction {txn_id}")
 
     def _send_prepare_async(self, participant_cluster, participant_port, prepare_request,
-                           txn_id, txn_proto, timeout_seconds=5.0,
+                           txn_id, txn_proto, timeout_seconds=12.0,
                            original_client_id=None, original_timestamp=None):
-        def send_rpc():
-            """Worker function to send RPC and handle response."""
+        """Send PREPARE to the participant off the consensus thread and turn its answer
+        (or the timeout) into exactly one COMMIT or ABORT entry."""
+        ts = original_timestamp if original_timestamp else int(time.time() * 1000)
+
+        def decide(decision, reason):
+            if not self._decide_2pc(txn_id, decision):
+                self.log(f"[2PC] Ignoring late {decision} for {txn_id} ({reason}); already decided")
+                return
+            with self.twopc_lock:
+                state = self.twopc_state.pop(txn_id, None)
+            if state and state.get('timer'):
+                state['timer'].cancel()
+            prefix = "2PC_COMMIT_" if decision == "C" else "2PC_ABORT_"
+            entry = consensus_pb2.RequestMessage(
+                client_id=f"{prefix}{txn_id}", transaction=txn_proto, timestamp=ts
+            )
+            self.log(f"[2PC] Decision {decision} for {txn_id}: {reason}")
+            self.paxos_node._inject_2pc_request_directly(entry)
+
+        def call_prepare(port, timeout):
+            channel = grpc.insecure_channel(f"localhost:{port}")
             try:
-                # Try expected leader first
+                stub = consensus_pb2_grpc.PaxosServiceStub(channel)
+                return stub.TwoPCPrepare(prepare_request, timeout=timeout)
+            finally:
+                channel.close()
+
+        def send_rpc():
+            try:
                 try:
                     self.log(f"[ASYNC PREPARE] Sending to participant leader {participant_port}")
-                    channel = grpc.insecure_channel(f"localhost:{participant_port}")
-                    stub = consensus_pb2_grpc.PaxosServiceStub(channel)
-                    response = stub.TwoPCPrepare(prepare_request, timeout=3.0)
-                    channel.close()
-                    self.log(f"[ASYNC PREPARE] Received response from {participant_port}")
-
-                    # If node is disabled/failed/not active, try multicast to other nodes
-                    if response and not response.prepared and response.message in ["Node disabled", "Node failed", "Node not active"]:
-                        self.log(f"[ASYNC PREPARE] Leader {participant_port} unavailable ({response.message}), multicasting to cluster {participant_cluster}")
-                        response = self._multicast_2pc_prepare(participant_cluster, prepare_request)
-
-                except Exception as timeout_error:
-                    self.log(f"[ASYNC PREPARE] Timeout/error from {participant_port}: {timeout_error}")
-                    # Try multicast to all participant nodes
-                    self.log(f"[ASYNC PREPARE] Multicasting to cluster {participant_cluster}")
+                    response = call_prepare(participant_port, 6.0)
+                except Exception as err:
+                    self.log(f"[ASYNC PREPARE] {participant_port} unreachable ({err}); multicasting to cluster {participant_cluster}")
                     response = self._multicast_2pc_prepare(participant_cluster, prepare_request)
 
-                # Cancel timer if response received
-                with self.twopc_lock:
-                    if txn_id in self.twopc_state:
-                        timer = self.twopc_state[txn_id].get('timer')
-                        if timer:
-                            timer.cancel()
-                        del self.twopc_state[txn_id]
+                # Temporary conditions (election in progress, relay failed): retry a few times
+                retries = 0
+                while (response is not None and not response.prepared
+                       and response.message.startswith("TEMPORARY:") and retries < 5):
+                    retries += 1
+                    self.log(f"[ASYNC PREPARE] Temporary failure ({response.message}); retry {retries}/5")
+                    time.sleep(0.3)
+                    try:
+                        response = call_prepare(participant_port, 6.0)
+                    except Exception:
+                        response = self._multicast_2pc_prepare(participant_cluster, prepare_request)
 
-                if response and response.prepared:
-                    self.log(f"[ASYNC PREPARE] Participant PREPARED for {txn_id}")
-                    # Queue COMMIT phase - MUST use 2PC txn_id for lock consistency
-                    # Participant needs the txn_id to release locks acquired during PREPARE
-                    commit_client_id = f"2PC_COMMIT_{txn_id}"
-                    commit_request = consensus_pb2.RequestMessage(
-                        client_id=commit_client_id,
-                        transaction=txn_proto,
-                        timestamp=original_timestamp if original_timestamp else int(time.time() * 1000)
-                    )
-                    # Directly inject COMMIT into leader processing (bypass queue)
-                    self.paxos_node._inject_2pc_request_directly(commit_request)
-                    self.log(f"[ASYNC PREPARE] Directly injected COMMIT for {txn_id} (client_id={commit_request.client_id})")
-                    return (True, "PREPARED")
+                if response is not None and response.prepared:
+                    decide("C", "participant PREPARED")
                 else:
-                    reject_msg = response.message if response else "No response from participant"
-
-                    # Check if this is a temporary failure (should retry, then skip if exhausted)
-                    if response and response.message.startswith("TEMPORARY:"):
-                        # Retry logic for temporary failures (e.g., Election in progress)
-                        max_temp_retries = 5
-                        retry_delay = 0.3  # 300ms between retries
-
-                        for retry_num in range(max_temp_retries):
-                            self.log(f"[ASYNC PREPARE] Temporary failure (retry {retry_num+1}/{max_temp_retries}): {reject_msg}")
-                            time.sleep(retry_delay)
-
-                            try:
-                                # Retry to the same port first
-                                channel = grpc.insecure_channel(f"localhost:{participant_port}")
-                                stub = consensus_pb2_grpc.PaxosServiceStub(channel)
-                                response = stub.TwoPCPrepare(prepare_request, timeout=2.0)
-                                channel.close()
-
-                                if response and response.prepared:
-                                    self.log(f"[ASYNC PREPARE] Retry succeeded - Participant PREPARED for {txn_id}")
-                                    # Cancel timer
-                                    with self.twopc_lock:
-                                        if txn_id in self.twopc_state:
-                                            timer = self.twopc_state[txn_id].get('timer')
-                                            if timer:
-                                                timer.cancel()
-                                            del self.twopc_state[txn_id]
-                                    # Queue COMMIT
-                                    commit_client_id = f"2PC_COMMIT_{txn_id}"
-                                    commit_request = consensus_pb2.RequestMessage(
-                                        client_id=commit_client_id,
-                                        transaction=txn_proto,
-                                        timestamp=original_timestamp if original_timestamp else int(time.time() * 1000)
-                                    )
-                                    # Directly inject COMMIT (bypass queue)
-                                    self.paxos_node._inject_2pc_request_directly(commit_request)
-                                    return (True, "PREPARED")
-                                elif response and not response.message.startswith("TEMPORARY:"):
-                                    # Permanent failure - stop retrying
-                                    reject_msg = response.message
-                                    break
-                                else:
-                                    reject_msg = response.message if response else "No response"
-                            except Exception as retry_err:
-                                self.log(f"[ASYNC PREPARE] Retry {retry_num+1} error: {retry_err}")
-                                # Try multicast on last retry
-                                if retry_num == max_temp_retries - 1:
-                                    response = self._multicast_2pc_prepare(participant_cluster, prepare_request)
-                                    if response and response.prepared:
-                                        self.log(f"[ASYNC PREPARE] Multicast retry succeeded for {txn_id}")
-                                        with self.twopc_lock:
-                                            if txn_id in self.twopc_state:
-                                                timer = self.twopc_state[txn_id].get('timer')
-                                                if timer:
-                                                    timer.cancel()
-                                                del self.twopc_state[txn_id]
-                                        commit_client_id = f"2PC_COMMIT_{txn_id}"
-                                        commit_request = consensus_pb2.RequestMessage(
-                                            client_id=commit_client_id,
-                                            transaction=txn_proto,
-                                            timestamp=original_timestamp if original_timestamp else int(time.time() * 1000)
-                                        )
-                                        # Directly inject COMMIT (bypass queue)
-                                        self.paxos_node._inject_2pc_request_directly(commit_request)
-                                        return (True, "PREPARED")
-
-                        # All retries exhausted - abort
-                        self.log(f"[ASYNC PREPARE] Temporary failure retries exhausted (SKIP): {reject_msg}")
-                        abort_client_id = f"2PC_ABORT_{txn_id}"
-                        abort_request = consensus_pb2.RequestMessage(
-                            client_id=abort_client_id,
-                            transaction=txn_proto,
-                            timestamp=original_timestamp if original_timestamp else int(time.time() * 1000)
-                        )
-                        # Directly inject ABORT (bypass queue)
-                        self.paxos_node._inject_2pc_request_directly(abort_request)
-                        self.log(f"[ASYNC PREPARE] Directly injected ABORT for {txn_id} after retries exhausted")
-                        return (False, f"SKIP_{reject_msg}")
-
-                    self.log(f"[ASYNC PREPARE] Participant rejected PREPARE (ABORT): {reject_msg}")
-                    # Queue ABORT for permanent failures - MUST use 2PC txn_id for lock consistency
-                    abort_client_id = f"2PC_ABORT_{txn_id}"
-                    abort_request = consensus_pb2.RequestMessage(
-                        client_id=abort_client_id,
-                        transaction=txn_proto,
-                        timestamp=original_timestamp if original_timestamp else int(time.time() * 1000)
-                    )
-                    # Directly inject ABORT (bypass queue)
-                    self.paxos_node._inject_2pc_request_directly(abort_request)
-                    self.log(f"[ASYNC PREPARE] Directly injected ABORT for {txn_id} after rejection")
-                    return (False, f"ABORT_{reject_msg}")
-
+                    decide("A", response.message if response is not None else "no response from participant")
             except Exception as e:
-                self.log(f"[ASYNC PREPARE] Error in send_rpc: {e}")
-                # Don't cancel timer - let it fire to trigger ABORT
-                return (False, f"ERROR_{str(e)}")
+                self.log(f"[ASYNC PREPARE] Error in send_rpc for {txn_id}: {e}")
+                decide("A", f"error {e}")
 
-        # Arm timer BEFORE starting async RPC
-        timer = threading.Timer(timeout_seconds, self._prepare_timeout_handler, args=[txn_id, txn_proto])
-        timer.start()
-
+        timer = threading.Timer(timeout_seconds, self._prepare_timeout_handler, args=[txn_id, txn_proto, ts])
         with self.twopc_lock:
             self.twopc_state[txn_id] = {
                 'phase': 'PREPARE_SENT',
                 'timer': timer,
                 'request': prepare_request,
-                'timestamp': time.time()
+                'timestamp': time.time(),
             }
+        timer.start()
+        return self.twopc_executor.submit(send_rpc)
 
-        # Submit async RPC
-        future = self.twopc_executor.submit(send_rpc)
-        return future
+    def _multicast_2pc_abort(self, participant_cluster, abort_request):
+        participant_ports = ClusterConfig.get_cluster_ports(participant_cluster)
+        self.log(f"Multicasting ABORT to ports: {participant_ports}")
+        for port in participant_ports:
+            try:
+                channel = grpc.insecure_channel(f"localhost:{port}")
+                stub = consensus_pb2_grpc.PaxosServiceStub(channel)
+                response = stub.TwoPCAbort(abort_request, timeout=2.0)
+                channel.close()
+                if response.aborted:
+                    return response
+            except Exception as e:
+                self.log(f"Multicast: Failed to reach {port} for ABORT: {e}")
+        return None
 
     def _fire_commit_to_participant(self, txn_id: str, participant_port: int,
-                                     commit_request, timeout_seconds: float = 3.0):
-        def send_rpc():
-            """Async RPC sender - fire and forget."""
-            try:
-                self.log(f"[2PC COMMIT] Sending to {participant_port} for {txn_id}")
-                channel = grpc.insecure_channel(f"localhost:{participant_port}")
-                stub = consensus_pb2_grpc.PaxosServiceStub(channel)
-                response = stub.TwoPCCommit(commit_request, timeout=2.0)
-                channel.close()
+                                     commit_request, timeout_seconds: float = 3.0, attempt: int = 1):
+        """Deliver the COMMIT decision to the participant; re-sent on timeout, never aborted.
 
-                if response and response.committed:
+        Once COMMIT has been chosen the decision is final, so the coordinator keeps
+        re-sending until the participant acknowledges, multicasting to the whole
+        participant cluster after the first attempt in case its leader changed.
+        """
+        participant_cluster = ClusterConfig.get_cluster_for_port(participant_port)
+
+        def send_rpc():
+            try:
+                if attempt == 1:
+                    self.log(f"[2PC COMMIT] Sending to {participant_port} for {txn_id}")
+                    channel = grpc.insecure_channel(f"localhost:{participant_port}")
+                    stub = consensus_pb2_grpc.PaxosServiceStub(channel)
+                    response = stub.TwoPCCommit(commit_request, timeout=2.0)
+                    channel.close()
+                else:
+                    self.log(f"[2PC COMMIT] Re-sending (attempt {attempt}) via multicast for {txn_id}")
+                    response = self._multicast_2pc_commit(participant_cluster, commit_request)
+
+                if response is not None and response.committed:
                     self.log(f"[2PC COMMIT] ACKed for {txn_id}")
                     self._complete_2pc(txn_id, success=True, phase='COMMIT')
                     return True
-                else:
-                    self.log(f"[2PC COMMIT] No ACK from {participant_port}, timer will trigger ABORT")
-                    return False
-
+                self.log(f"[2PC COMMIT] No ACK for {txn_id} yet; timer will re-send")
+                return False
             except Exception as e:
-                self.log(f"[2PC COMMIT] Error: {e}, timer will trigger ABORT")
+                self.log(f"[2PC COMMIT] Error for {txn_id}: {e}; timer will re-send")
                 return False
 
-        # Arm timer BEFORE submitting RPC
-        timer = threading.Timer(
-            timeout_seconds,
-            self._on_commit_timeout,
-            args=[txn_id]
-        )
-
-        # Register state in unified table
+        timer = threading.Timer(timeout_seconds, self._on_commit_timeout, args=[txn_id])
         with self.twopc_lock:
             self.twopc_state[txn_id] = {
                 'phase': 'COMMIT_SENT',
                 'timer': timer,
                 'request': commit_request,
                 'participant_port': participant_port,
-                'timestamp': time.time()
+                'attempt': attempt,
+                'timestamp': time.time(),
             }
-
         timer.start()
-
-        # Fire async RPC (single-shot)
         self.twopc_executor.submit(send_rpc)
 
     def _on_commit_timeout(self, txn_id: str):
-        """Timer callback for COMMIT timeout - immediately ABORT (no retry)."""
+        """COMMIT not acknowledged: re-send it (bounded), never fall back to ABORT."""
         with self.twopc_lock:
-            if txn_id not in self.twopc_state:
-                # Already completed (ACK received before timeout)
-                return
-            state = self.twopc_state.pop(txn_id)
-
-        # 2PC atomic commitment: COMMIT not ACKed, must ABORT
-        self.log(f"[COMMIT TIMEOUT] No ACK for {txn_id}, falling back to ABORT")
-
-        # Queue ABORT through Paxos to ensure consistency across replicas
-        abort_client_id = f"2PC_ABORT_{txn_id}"
-        abort_request = consensus_pb2.RequestMessage(
-            client_id=abort_client_id,
-            transaction=state['request'].transaction,
-            timestamp=int(time.time() * 1000)
+            state = self.twopc_state.pop(txn_id, None)
+        if state is None:
+            return  # ACK arrived before the timer fired
+        attempt = state.get('attempt', 1)
+        if attempt >= self.MAX_2PC_DECISION_RETRIES:
+            self.log(f"[COMMIT TIMEOUT] No ACK for {txn_id} after {attempt} attempts; decision stands, giving up re-sending")
+            return
+        self.log(f"[COMMIT TIMEOUT] No ACK for {txn_id}; re-sending COMMIT (attempt {attempt + 1})")
+        self._fire_commit_to_participant(
+            txn_id, state['participant_port'], state['request'], attempt=attempt + 1
         )
-        # Directly inject ABORT (bypass queue)
-        self.paxos_node._inject_2pc_request_directly(abort_request)
-        self.log(f"[COMMIT TIMEOUT] Directly injected ABORT for {txn_id}")
 
     def _fire_abort_to_participant(self, txn_id: str, participant_port: int,
-                                   abort_request, timeout_seconds: float = 3.0):
-        def send_rpc():
-            """Async RPC sender - fire and forget."""
-            try:
-                self.log(f"[2PC ABORT] Sending to {participant_port} for {txn_id}")
-                channel = grpc.insecure_channel(f"localhost:{participant_port}")
-                stub = consensus_pb2_grpc.PaxosServiceStub(channel)
-                response = stub.TwoPCAbort(abort_request, timeout=2.0)
-                channel.close()
+                                   abort_request, timeout_seconds: float = 3.0, attempt: int = 1):
+        """Deliver the ABORT decision to the participant; re-sent on timeout (bounded)."""
+        participant_cluster = ClusterConfig.get_cluster_for_port(participant_port)
 
-                if response and response.aborted:
+        def send_rpc():
+            try:
+                if attempt == 1:
+                    self.log(f"[2PC ABORT] Sending to {participant_port} for {txn_id}")
+                    channel = grpc.insecure_channel(f"localhost:{participant_port}")
+                    stub = consensus_pb2_grpc.PaxosServiceStub(channel)
+                    response = stub.TwoPCAbort(abort_request, timeout=2.0)
+                    channel.close()
+                else:
+                    self.log(f"[2PC ABORT] Re-sending (attempt {attempt}) via multicast for {txn_id}")
+                    response = self._multicast_2pc_abort(participant_cluster, abort_request)
+
+                if response is not None and response.aborted:
                     self.log(f"[2PC ABORT] ACKed for {txn_id}")
                     self._complete_2pc(txn_id, success=True, phase='ABORT')
                     return True
-                else:
-                    self.log(f"[2PC ABORT] No ACK from {participant_port}, timer will cleanup")
-                    return False
-
+                self.log(f"[2PC ABORT] No ACK for {txn_id} yet; timer will re-send")
+                return False
             except Exception as e:
-                self.log(f"[2PC ABORT] Error: {e}, timer will cleanup")
+                self.log(f"[2PC ABORT] Error for {txn_id}: {e}; timer will re-send")
                 return False
 
-        # Arm timer BEFORE submitting RPC
-        timer = threading.Timer(
-            timeout_seconds,
-            self._on_abort_timeout,
-            args=[txn_id]
-        )
-
-        # Register state in unified table
+        timer = threading.Timer(timeout_seconds, self._on_abort_timeout, args=[txn_id])
         with self.twopc_lock:
             self.twopc_state[txn_id] = {
                 'phase': 'ABORT_SENT',
                 'timer': timer,
                 'request': abort_request,
                 'participant_port': participant_port,
-                'timestamp': time.time()
+                'attempt': attempt,
+                'timestamp': time.time(),
             }
-
         timer.start()
-
-        # Fire async RPC (single-shot)
         self.twopc_executor.submit(send_rpc)
 
     def _on_abort_timeout(self, txn_id: str):
-        """Timer callback for ABORT timeout - just cleanup (no retry)."""
+        """ABORT not acknowledged: re-send it (bounded)."""
         with self.twopc_lock:
-            if txn_id not in self.twopc_state:
-                # Already completed (ACK received before timeout)
-                return
-            del self.twopc_state[txn_id]
-
-        # Best-effort ABORT: if not ACKed, participant will timeout locks
-        self.log(f"[ABORT TIMEOUT] No ACK for {txn_id}, cleanup done (participant will timeout locks)")
+            state = self.twopc_state.pop(txn_id, None)
+        if state is None:
+            return
+        attempt = state.get('attempt', 1)
+        if attempt >= self.MAX_2PC_DECISION_RETRIES:
+            self.log(f"[ABORT TIMEOUT] No ACK for {txn_id} after {attempt} attempts; giving up (participant locks expire)")
+            return
+        self.log(f"[ABORT TIMEOUT] No ACK for {txn_id}; re-sending ABORT (attempt {attempt + 1})")
+        self._fire_abort_to_participant(
+            txn_id, state['participant_port'], state['request'], attempt=attempt + 1
+        )
 
     def _complete_2pc(self, txn_id: str, success: bool, phase: str):
         """Helper to complete a 2PC transaction - cancel timer and remove from state."""
@@ -1191,13 +929,15 @@ class PaxosNodeData:
         if extra:
             entry["extra"] = extra
 
-        self.request_log.append(entry)
-
         try:
-            with open(self.request_log_file, "w") as f:
-                json.dump(self.request_log, f, indent=2, default=str)
+            line = json.dumps(entry, default=str) + "\n"
         except Exception as exc:
-            self.log(f"Error writing request log: {exc}")
+            self.log(f"Error encoding request event: {exc}")
+            return
+        with self._log_lock:
+            self._request_log_fh.write(line)
+            # NEW-VIEW events are what PrintView reads; make them visible right away
+            self._maybe_flush_logs(force=event_type in ("NEW_VIEW_SENT", "NEW_VIEW_RECEIVED"))
 
 
 class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
@@ -1211,34 +951,19 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
 
     def TwoPCPrepare(self, request, context):
         try:
-            # Disabled nodes do not respond - abort immediately
-            # This triggers coordinator timeout/error → multicast to all nodes
+            # Disabled/failed nodes do not answer: the coordinator times out and multicasts
             if not self.data.is_enabled or self.node.is_failed() or not self.data.is_active:
                 context.abort(grpc.StatusCode.UNAVAILABLE, "Node unavailable")
                 return
 
             txn_id = request.transaction_id
             transaction = request.transaction
-
             self.data.log(
                 f"2PC PREPARE RPC received: txn_id={txn_id}, "
                 f"{transaction.sender_id}->{transaction.receiver_id}:{transaction.amount}"
             )
 
-            # Deduplication: check if already processed (from multicast)
-            if txn_id in self.data.processed_2pc_transactions:
-                self.data.log(f"Duplicate 2PC PREPARE txn_id={txn_id}, ignoring")
-                return consensus_pb2.TwoPCPrepareResponse(
-                    transaction_id=txn_id,
-                    prepared=True,
-                    message="Already processed (duplicate)"
-                )
-
-            # Mark as processed
-            self.data.processed_2pc_transactions.add(txn_id)
-
-            # EARLY BACKUP FORWARDING: If we're a backup, forward to leader immediately
-            # without doing pre-checks or quorum checks (those are leader's responsibility)
+            # Backups only relay; they keep no record, so a later retry is judged by the leader
             if not self.data.is_leader:
                 leader_port = self.data.get_current_leader_port()
                 if leader_port and leader_port != self.data.port:
@@ -1252,106 +977,94 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
                     except Exception as relay_error:
                         self.data.log(f"Relay to leader failed: {relay_error}")
                         return consensus_pb2.TwoPCPrepareResponse(
-                            transaction_id=txn_id,
-                            prepared=False,
+                            transaction_id=txn_id, prepared=False,
                             message="TEMPORARY:Leader relay failed"
                         )
-                else:
-                    # No known leader - return temporary failure
-                    self.data.log(f"Backup received 2PC PREPARE but no known leader")
-                    return consensus_pb2.TwoPCPrepareResponse(
-                        transaction_id=txn_id,
-                        prepared=False,
-                        message="TEMPORARY:No leader available"
-                    )
-
-            # From here on, we are the leader
-            # Participant-side lock check before queuing into Paxos (per SKIP/ABORT rules)
-            try:
-                sender_id = int(transaction.sender_id)
-                receiver_id = int(transaction.receiver_id)
-                amount = transaction.amount
-                prepared, prep_msg = self.data.participant.handle_prepare(
-                    txn_id=txn_id,
-                    sender_id=sender_id,
-                    receiver_id=receiver_id,
-                    amount=amount
-                )
-                if not prepared:
-                    # Receiver locked → ABORT back to coordinator (no Paxos enqueue)
-                    self.data.log(f"[ABORT] Participant rejecting PREPARE txn_id={txn_id}: {prep_msg}")
-                    return consensus_pb2.TwoPCPrepareResponse(
-                        transaction_id=txn_id,
-                        prepared=False,
-                        message=prep_msg
-                    )
-            except Exception as prep_err:
-                self.data.log(f"Error in participant pre-check for txn_id={txn_id}: {prep_err}")
+                self.data.log("Backup received 2PC PREPARE but no known leader")
                 return consensus_pb2.TwoPCPrepareResponse(
-                    transaction_id=txn_id,
-                    prepared=False,
-                    message=str(prep_err)
+                    transaction_id=txn_id, prepared=False,
+                    message="TEMPORARY:No leader available"
                 )
 
-            # Create a RequestMessage for Paxos consensus
-            # Note: No explicit quorum check needed - Paxos ACCEPT phase will
-            # naturally fail if quorum is unavailable
-            paxos_request = consensus_pb2.RequestMessage(
-                client_id=f"2PC_PREPARE_{txn_id}",
-                transaction=transaction,
-                timestamp=int(time.time() * 1000)
-            )
-
-            # We are the leader (backups returned early above)
-            # Create event to wait for verdict
-            prepare_event = threading.Event()
-            prepare_client_id = paxos_request.client_id  # "2PC_PREPARE_{txn_id}"
-
+            # Leader: one Paxos instance per txn_id. A duplicate PREPARE (coordinator retry
+            # or multicast) is answered from the recorded decision, or waits on the in-flight one.
+            prepare_client_id = f"2PC_PREPARE_{txn_id}"
             with self.data.pending_2pc_prepare_lock:
-                self.data.pending_2pc_prepare_verdicts[prepare_client_id] = {
-                    'event': prepare_event,
-                    'verdict': None
-                }
+                decided = self.data.twopc_prepare_results.get(txn_id)
+                if decided is not None:
+                    self.data.log(f"Duplicate 2PC PREPARE txn_id={txn_id}: answering from decision '{decided}'")
+                    return consensus_pb2.TwoPCPrepareResponse(
+                        transaction_id=txn_id, prepared=(decided == "success"),
+                        message=f"Already decided ({decided})"
+                    )
+                entry = self.data.pending_2pc_prepare_verdicts.get(prepare_client_id)
+                first_request = entry is None
+                if first_request:
+                    entry = {'event': threading.Event(), 'verdict': None}
+                    self.data.pending_2pc_prepare_verdicts[prepare_client_id] = entry
 
-            # Queue into Paxos
-            self.data.client_request_queue.put(paxos_request)
-            self.data.log(f"Leader queued 2PC PREPARE into Paxos for txn_id={txn_id}, waiting for verdict...")
+            if first_request:
+                # Fast reject when the receiver is locked by another transaction
+                try:
+                    prepared, prep_msg = self.data.participant.handle_prepare(
+                        txn_id=txn_id,
+                        sender_id=int(transaction.sender_id),
+                        receiver_id=int(transaction.receiver_id),
+                        amount=transaction.amount,
+                    )
+                except Exception as prep_err:
+                    prepared, prep_msg = False, str(prep_err)
+                if not prepared:
+                    self.data.log(f"[ABORT] Participant rejecting PREPARE txn_id={txn_id}: {prep_msg}")
+                    self._signal_prepare_verdict(prepare_client_id, "aborted")
+                    return consensus_pb2.TwoPCPrepareResponse(
+                        transaction_id=txn_id, prepared=False, message=prep_msg
+                    )
 
-            # Wait for verdict with timeout (Paxos consensus + execution)
-            verdict_timeout = 5.0  # seconds
-            verdict_received = prepare_event.wait(timeout=verdict_timeout)
+                paxos_request = consensus_pb2.RequestMessage(
+                    client_id=prepare_client_id,
+                    transaction=transaction,
+                    timestamp=int(time.time() * 1000),
+                )
+                self.data.client_request_queue.put(paxos_request)
+                self.data.log(f"Leader queued 2PC PREPARE into Paxos for txn_id={txn_id}, waiting for verdict...")
+            else:
+                self.data.log(f"Duplicate 2PC PREPARE txn_id={txn_id} while in flight; waiting on the same verdict")
 
-            # Retrieve and clean up verdict entry
-            with self.data.pending_2pc_prepare_lock:
-                entry = self.data.pending_2pc_prepare_verdicts.pop(prepare_client_id, None)
-
-            if not verdict_received or entry is None:
+            entry['event'].wait(timeout=5.0)
+            verdict = entry.get('verdict')
+            if verdict is None:
                 self.data.log(f"[TIMEOUT] 2PC PREPARE verdict timeout for txn_id={txn_id}")
                 return consensus_pb2.TwoPCPrepareResponse(
-                    transaction_id=txn_id,
-                    prepared=False,
+                    transaction_id=txn_id, prepared=False,
                     message="TIMEOUT: Paxos verdict not received"
                 )
 
-            verdict = entry.get('verdict')
-            self.data.log(f"2PC PREPARE verdict received for txn_id={txn_id}: {verdict}")
-
-            # Determine if PREPARED or ABORTED based on verdict
-            # "success" = prepared, "aborted"/"failure" = not prepared
             is_prepared = verdict == "success"
+            self.data.log(f"2PC PREPARE verdict for txn_id={txn_id}: {verdict}")
             return consensus_pb2.TwoPCPrepareResponse(
-                transaction_id=txn_id,
-                prepared=is_prepared,
-                message=f"PREPARED" if is_prepared else f"ABORTED ({verdict})"
+                transaction_id=txn_id, prepared=is_prepared,
+                message="PREPARED" if is_prepared else f"ABORTED ({verdict})"
             )
 
         except Exception as e:
             self.data.log(f"Error handling 2PC PREPARE: {e}")
             return consensus_pb2.TwoPCPrepareResponse(
-                transaction_id=request.transaction_id,
-                prepared=False,
-                message=f"Error: {str(e)}"
+                transaction_id=request.transaction_id, prepared=False, message=f"Error: {str(e)}"
             )
+
+    def _signal_prepare_verdict(self, prepare_client_id, verdict):
+        """Record the participant leader's PREPARE decision and wake every waiting RPC."""
+        txn_id = prepare_client_id[len("2PC_PREPARE_"):]
+        with self.data.pending_2pc_prepare_lock:
+            self.data.twopc_prepare_results[txn_id] = verdict
+            entry = self.data.pending_2pc_prepare_verdicts.pop(prepare_client_id, None)
+        if entry is not None:
+            entry['verdict'] = verdict
+            entry['event'].set()
+            self.data.log(f"2PC PREPARE verdict signaled: {prepare_client_id} -> {verdict}")
+        else:
+            self.data.log(f"2PC PREPARE verdict recorded (no waiter): {prepare_client_id} -> {verdict}")
 
     def TwoPCCommit(self, request, context):
         try:
@@ -1541,77 +1254,264 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
                 message=f"Error: {str(e)}"
             )
 
+    def QueryBalance(self, request, context):
+        """Read-only balance query answered by the leader without running consensus.
+
+        Linearizable reads must come from the leader (backups relay to it); weaker
+        levels are served locally. The read waits briefly for an in-flight lock on the
+        account so it does not return a prepared-but-undecided 2PC value.
+        """
+        account_str = request.account_id
+        level = request.consistency_level
+        try:
+            if not self.data.is_enabled or self.node.is_failed() or not self.data.is_active:
+                return consensus_pb2.BalanceQueryResponse(
+                    account_id=account_str, success=False, message="Node unavailable",
+                    consistency_level=level, leader_port=self.data.known_leader_port or 0,
+                )
+            account_id = int(account_str)
+            if ClusterConfig.get_cluster_for_account(account_id) != self.data.cluster_id:
+                return consensus_pb2.BalanceQueryResponse(
+                    account_id=account_str, success=False, message="Wrong cluster",
+                    consistency_level=level,
+                )
+            if level == consensus_pb2.LINEARIZABLE and not self.data.is_leader:
+                leader_port = self.data.get_current_leader_port()
+                if leader_port and leader_port != self.data.port:
+                    try:
+                        channel = grpc.insecure_channel(f"localhost:{leader_port}")
+                        stub = consensus_pb2_grpc.PaxosServiceStub(channel)
+                        response = stub.QueryBalance(request, timeout=3.0)
+                        channel.close()
+                        return response
+                    except Exception as relay_error:
+                        self.data.log(f"Balance relay to leader {leader_port} failed: {relay_error}")
+                return consensus_pb2.BalanceQueryResponse(
+                    account_id=account_str, success=False, message="TEMPORARY:No leader available",
+                    consistency_level=level, leader_port=leader_port or 0,
+                )
+
+            deadline = time.time() + 2.0
+            while self.data.lock_manager.is_locked(account_id) and time.time() < deadline:
+                time.sleep(0.02)
+            still_locked = self.data.lock_manager.is_locked(account_id)
+            balance = self.data.state_store.get_balance(account_id)
+            if balance is None:
+                return consensus_pb2.BalanceQueryResponse(
+                    account_id=account_str, success=False, message="Account not found",
+                    consistency_level=level, leader_port=self.data.port,
+                )
+            self.data.log(f"Balance query {account_id} -> {balance}{' (locked)' if still_locked else ''}")
+            return consensus_pb2.BalanceQueryResponse(
+                account_id=account_str, balance=balance, success=True,
+                message="LOCKED" if still_locked else "OK",
+                consistency_level=level, leader_port=self.data.port,
+            )
+        except Exception as e:
+            self.data.log(f"Error handling balance query: {e}")
+            return consensus_pb2.BalanceQueryResponse(
+                account_id=account_str, success=False, message=f"Error: {e}", consistency_level=level,
+            )
+
+    # ===== Batched consensus messages =====
+
+    def AcceptBatch(self, request, context):
+        """Backup side: store every proposal in the batch, answer with one ACCEPTED batch."""
+        try:
+            if not self.data.is_enabled or self.node.is_failed() or not self.data.is_active:
+                return consensus_pb2.Empty()
+            ballot = request.ballot_number
+            if not (
+                self.data.promised_ballot is None
+                or self.node._is_higher_ballot(ballot, self.data.promised_ballot)
+                or self.node._is_same_ballot(ballot, self.data.promised_ballot)
+            ):
+                self.data.log(f"Ignoring ACCEPT batch with stale ballot {ballot.term_id}")
+                return consensus_pb2.Empty()
+
+            seqs = []
+            for acc in request.accepts:
+                req = acc.message
+                seq_num = acc.sequence_number
+                self.node._update_current_set_number(req)
+                self.data.accepted_proposals[seq_num] = (ballot, req, acc.phase)
+                if self.data.timing or self.data.verbose:
+                    self.node.record_request_event(
+                        "ACCEPTED_PROPOSAL", req, sequence_number=seq_num,
+                        extra={"ballot_term": ballot.term_id},
+                    )
+                seqs.append(seq_num)
+            self.data._reset_leader_timer()
+            if not seqs:
+                return consensus_pb2.Empty()
+            self.data.log(f"Received ACCEPT batch of {len(seqs)} (seq {seqs[0]}..{seqs[-1]})")
+
+            leader_port = ballot.node_id
+            stub = self.node.peer_stubs.get(leader_port)
+            if stub is None:
+                stub = self.node._get_peer_stub(leader_port)
+            if stub is None:
+                self.data.log(f"No stub for leader {leader_port}; cannot answer ACCEPT batch")
+                return consensus_pb2.Empty()
+            accepted = consensus_pb2.AcceptedBatchMessage(
+                ballot_number=ballot, backup_node_id=self.data.port, sequence_numbers=seqs
+            )
+            self.node._rpc_async(stub.AcceptedBatch, accepted, leader_port, "ACCEPTED_BATCH")
+            return consensus_pb2.Empty()
+        except Exception as e:
+            self.data.log(f"Error handling accept batch: {e}")
+            return consensus_pb2.Empty()
+
+    def AcceptedBatch(self, request, context):
+        """Leader side: count votes for every sequence in the batch, commit those with a
+        majority, and send them to the backups as one COMMIT batch."""
+        try:
+            if not self.data.is_enabled or self.node.is_failed() or not self.data.is_active:
+                return consensus_pb2.Empty()
+            ballot = request.ballot_number
+            sender = request.backup_node_id
+            majority_needed = self.data.get_majority_size()
+            newly_committed = []
+            for seq in request.sequence_numbers:
+                if seq in self.data.committed_log:
+                    continue
+                proposal = self.data.accepted_proposals.get(seq)
+                if proposal is None:
+                    continue  # unknown here (e.g. proposed by a previous leader)
+                message = proposal[1]
+                current = self.data.accepts_received.get(seq)
+                if current is None:
+                    current = {"ballot": ballot, "nodes": set(), "message": message}
+                    self.data.accepts_received[seq] = current
+                if self.node._is_same_ballot(ballot, current["ballot"]):
+                    current["nodes"].add(sender)
+                    if len(current["nodes"]) + 1 >= majority_needed:
+                        newly_committed.append((seq, current["message"], ballot))
+                        self.data.accepts_received.pop(seq, None)
+                elif self.node._is_higher_ballot(ballot, current["ballot"]):
+                    self.data.accepts_received[seq] = {"ballot": ballot, "nodes": {sender}, "message": message}
+            if newly_committed:
+                self._commit_sequences(newly_committed)
+            return consensus_pb2.Empty()
+        except Exception as e:
+            self.data.log(f"Error handling accepted batch: {e}")
+            return consensus_pb2.Empty()
+
+    def CommitBatch(self, request, context):
+        """Backup side: record every COMMIT in the batch, then schedule execution once."""
+        try:
+            if not self.data.is_enabled or self.node.is_failed() or not self.data.is_active:
+                return consensus_pb2.Empty()
+            for commit in request.commits:
+                self.node._update_current_set_number(commit.message)
+                self._record_commit(commit)
+            self.data._reset_leader_timer()
+            if len(request.commits):
+                self.data.log(
+                    f"Received COMMIT batch of {len(request.commits)} "
+                    f"(seq {request.commits[0].sequence_number}..{request.commits[-1].sequence_number})"
+                )
+            self.node._signal_execution()
+            return consensus_pb2.Empty()
+        except Exception as e:
+            self.data.log(f"Error handling commit batch: {e}")
+            return consensus_pb2.Empty()
+
+    def _commit_sequences(self, items):
+        """Commit several (seq, message, ballot) at once and send one COMMIT batch."""
+        commits = []
+        for seq, message, ballot in items:
+            commit_msg = self._commit_sequence(seq, message, ballot, broadcast=False)
+            if commit_msg is not None:
+                commits.append(commit_msg)
+        if not commits:
+            return
+        batch = consensus_pb2.CommitBatchMessage(ballot_number=items[0][2], commits=commits)
+        for port, stub in self.node.peer_stubs.items():
+            self.node._rpc_async(stub.CommitBatch, batch, port, "COMMIT_BATCH")
+        self.data.log(
+            f"Committed batch of {len(commits)} (seq {commits[0].sequence_number}..{commits[-1].sequence_number}); execution scheduled"
+        )
+        self.node._signal_execution()
+
     # ===== Original Paxos Handlers (from paxos_node_server.py) =====
+
+    def _accept_client_request(self, request):
+        """Validate/route one client request. Returns the request if it must go through
+        consensus (the caller enqueues it), None if it was handled or dropped here."""
+        self.node._update_current_set_number(request)
+
+        if self.node.is_failed():
+            self.data.log("Node in fail-stop mode; ignoring client request")
+            return None
+
+        txn_key = self.data.build_transaction_key(request)
+        if txn_key and txn_key in self.data.processed_transactions:
+            cached = self.data.processed_transactions[txn_key]
+            self.data.pending_no_leader_requests.discard(txn_key)
+            self.node.record_request_event(
+                "DROPPED_DUPLICATE_REQUEST",
+                request,
+                extra={"verdict": cached.get("verdict")},
+            )
+            self._respond_with_cached_result(request, cached)
+            return None
+
+        if not self.data.is_enabled:
+            self.node.record_request_event("REQUEST_IGNORED_DISABLED", request)
+            self.data.log("Node disabled; ignoring client request")
+            return None
+
+        consistency_level = getattr(request, 'consistency_level', consensus_pb2.LINEARIZABLE)
+
+        if consistency_level == consensus_pb2.CAUSAL:
+            # Always queue - worker handles leader check and routing
+            self._enqueue_causal_request_from_handler(request)
+            self.data._reset_leader_timer()
+            self.node.record_request_event("CAUSAL_REQUEST_QUEUED", request)
+            self.data.log(f"[CAUSAL] Queued causal request: {request.client_id}")
+            return None
+
+        if consistency_level == consensus_pb2.EVENTUAL:
+            self.data.eventual_pending_queue.put(request)
+            self.data.log(f"[EVENTUAL] Queued eventual request: {request.client_id}")
+            return None
+
+        # LINEARIZABLE: full Paxos consensus (cross-shard requests get phase "P")
+        self.data._reset_leader_timer()
+        if self.data.timing or self.data.verbose:
+            self.node.record_request_event("REQUEST_QUEUED", request)
+        self.data.log(f"[TRACE] Queued client request: {request.client_id}")
+        return request
 
     def Request(self, request, context):
         try:
-            self.node._update_current_set_number(request)
-
-            if self.node.is_failed():
-                self.data.log("Node in fail-stop mode; ignoring client request")
-                return consensus_pb2.Empty()
-
-            txn_key = self.data.build_transaction_key(request)
-            if txn_key and txn_key in self.data.processed_transactions:
-                cached = self.data.processed_transactions[txn_key]
-                self.data.pending_no_leader_requests.discard(txn_key)
-                self.node.record_request_event(
-                    "DROPPED_DUPLICATE_REQUEST",
-                    request,
-                    extra={"verdict": cached.get("verdict")},
-                )
-                self._respond_with_cached_result(request, cached)
-                return consensus_pb2.Empty()
-
-            if not self.data.is_enabled:
-                self.node.record_request_event("REQUEST_IGNORED_DISABLED", request)
-                self.data.log("Node disabled; ignoring client request")
-                return consensus_pb2.Empty()
-
-            # Check consistency level and route accordingly
-            consistency_level = getattr(request, 'consistency_level', consensus_pb2.LINEARIZABLE)
-
-            # CONSISTENCY ROUTING: Queue causal/eventual for worker processing (like linearizable)
-            # Worker thread handles leader/backup routing, deduplication, etc.
-            if consistency_level == consensus_pb2.CAUSAL:
-                # Always queue - worker handles leader check and routing
-                self._enqueue_causal_request_from_handler(request)
-                self.data._reset_leader_timer()
-                self.node.record_request_event("CAUSAL_REQUEST_QUEUED", request)
-                self.data.log(f"[CAUSAL] Queued causal request: {request.client_id}")
-                return consensus_pb2.Empty()
-
-            if consistency_level == consensus_pb2.EVENTUAL:
-                # Eventual: Use queue architecture to avoid losing requests during elections
-                # Deduplication check first
-                txn_key = self.data.build_transaction_key(request)
-                if txn_key and txn_key in self.data.processed_transactions:
-                    cached = self.data.processed_transactions[txn_key]
-                    self.data.log(f"[EVENTUAL] Skipping duplicate {txn_key}")
-                    self._respond_with_cached_result(request, cached)
-                    return consensus_pb2.Empty()
-
-                # Enqueue for worker processing (handles leader/non-leader routing)
-                self.data.eventual_pending_queue.put(request)
-                self.data.log(f"[EVENTUAL] Queued eventual request: {request.client_id}")
-                return consensus_pb2.Empty()
-
-            # LINEARIZABLE: Queue for full Paxos consensus
-            # Cross-shard transactions will have phase="P" assigned automatically
-            # and will be routed to coordinator/participant phase execution
-            self.data.client_request_queue.put(request)
-            self.data._reset_leader_timer()
-            self.node.record_request_event("REQUEST_QUEUED", request)
-            ctx = self.data.format_request_context(request)
-            self.data.log(
-                f"Queued client request: {request.client_id} -> {request.transaction} ({ctx})"
-            )
+            queued = self._accept_client_request(request)
+            if queued is not None:
+                self.data.client_request_queue.put(queued)
             return consensus_pb2.Empty()
-
         except Exception as e:
             import traceback
-            tb = traceback.format_exc()
-            self.data.log(f"Error handling request: {e}\n{tb}")
+            self.data.log(f"Error handling request: {e}\n{traceback.format_exc()}")
+            return consensus_pb2.Empty()
+
+    def RequestBatch(self, request, context):
+        """Many client requests in one RPC; they enter the consensus queue as one item."""
+        try:
+            queued = []
+            for r in request.requests:
+                try:
+                    accepted = self._accept_client_request(r)
+                except Exception as e:
+                    self.data.log(f"Error handling batched request {r.client_id}: {e}")
+                    continue
+                if accepted is not None:
+                    queued.append(accepted)
+            if queued:
+                self.data.client_request_queue.put(queued)
+            return consensus_pb2.Empty()
+        except Exception as e:
+            self.data.log(f"Error handling request batch: {e}")
             return consensus_pb2.Empty()
 
     def Response(self, request, context):
@@ -1647,7 +1547,10 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
             ):
                 return consensus_pb2.Empty()
 
-            if self.node._leader_timer_expired():
+            # Promise right away when the timer has expired or when this node has never
+            # seen a leader (startup): there is no live leader to protect.
+            never_had_leader = self.data.promised_ballot is None and self.data.known_leader_port is None
+            if self.node._leader_timer_expired() or never_had_leader:
                 self.node._promise_ballot(incoming)
                 self.data.deferred_prepare = None
             else:
@@ -1773,86 +1676,6 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
             self.data.accepted_proposals[seq_num] = (ballot, req, phase)
             self.data._reset_leader_timer()
 
-            # LOCK ACQUISITION: Leader-only (backups do not lock)
-            # CRITICAL: Skip lock acquisition for COMMIT/ABORT phases (phase="C"/"A")
-            # Locks were already acquired during PREPARE phase (phase="P")
-            # Attempting to acquire with different txn_id would cause deadlock!
-            should_acquire_locks = (
-                self.data.is_leader
-                and req and req.transaction
-                and req.transaction.sender_id not in [NOOP_SENDER_ID, ""]
-                and phase not in ["C", "A"]  # Skip for COMMIT/ABORT - locks already held from PREPARE
-            )
-
-            if should_acquire_locks:
-                try:
-                    sender_id = int(req.transaction.sender_id)
-                    receiver_id = int(req.transaction.receiver_id)
-                    amount = req.transaction.amount
-                    timestamp = req.timestamp
-
-                    # Generate deterministic transaction ID for locking
-                    # For 2PC transactions, extract the embedded txn_id to ensure consistency
-                    client_id = req.client_id
-                    if client_id.startswith("2PC_PREPARE_"):
-                        txn_id = client_id[len("2PC_PREPARE_"):]
-                    elif client_id.startswith("2PC_COMMIT_"):
-                        txn_id = client_id[len("2PC_COMMIT_"):]
-                    elif client_id.startswith("2PC_ABORT_"):
-                        txn_id = client_id[len("2PC_ABORT_"):]
-                    else:
-                        # Non-2PC: simple deterministic txn_id
-                        txn_id = f"{client_id}_{timestamp}"
-
-                    # Determine which accounts this cluster manages
-                    accounts_to_lock = []
-                    sender_cluster = ClusterConfig.get_cluster_for_account(sender_id)
-                    receiver_cluster = ClusterConfig.get_cluster_for_account(receiver_id)
-
-                    if sender_cluster == self.data.cluster_id:
-                        accounts_to_lock.append(sender_id)
-                    if receiver_cluster == self.data.cluster_id and receiver_id != sender_id:
-                        accounts_to_lock.append(receiver_id)
-
-                    # Acquire locks on accounts managed by this cluster
-                    if accounts_to_lock:
-                        lock_acquired = self.data.lock_manager.try_acquire_locks(
-                            accounts_to_lock, txn_id
-                        )
-                        if lock_acquired:
-                            # WAL LOGGING: Log before-state for recovery
-                            # Get current balances of locked accounts
-                            before_state = {}
-                            for account_id in accounts_to_lock:
-                                balance = self.data._run_async(self.data.state_store.get_balance(account_id))
-                                if balance is None:
-                                    balance = 10  # Default initial balance
-                                before_state[account_id] = balance
-
-                            # Log to WAL for crash recovery
-                            self.data.wal_manager.log_before_state(
-                                txn_id, accounts_to_lock, before_state
-                            )
-
-                            self.data.log(
-                                f"[LOCK] Acquired locks on {accounts_to_lock} for {txn_id} during ACCEPT"
-                            )
-                            self.data.log(
-                                f"[WAL] Logged before-state for {txn_id}: {before_state}"
-                            )
-                        else:
-                            # PERFORMANCE FIX: Send ACCEPTED even if locks fail!
-                            # Locks will be retried at execution time.
-                            # This prevents leader from waiting forever for ACCEPTED messages.
-                            self.data.log(
-                                f"[LOCK DEFER] Could not acquire locks on {accounts_to_lock} for {txn_id} "
-                                "during ACCEPT - will retry at execution time"
-                            )
-                            # Don't WAL log yet - will do so when locks acquired at execution
-                except (ValueError, AttributeError) as e:
-                    # Not a valid transaction (e.g., NOOP), skip locking
-                    pass
-
             self.node.record_request_event(
                 "ACCEPTED_PROPOSAL",
                 req,
@@ -1970,6 +1793,7 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
         self.data.promised_ballot = ballot
         self.data._reset_leader_timer()
         self.data.known_leader_port = ballot.node_id
+        self.data.settle_election_timeout()
 
         if self.data.is_leader and ballot.node_id != self.data.port:
             self.data.is_leader = False
@@ -2191,6 +2015,67 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
             except Exception as e:
                 self.data.log(f"[CAUSAL] Error sending Commit to {port}: {e}")
 
+    def _record_commit(self, request):
+        """Record one COMMIT (a CommitMessage) in the committed log; used by the
+        single-message and batched handlers. Execution is signaled by the caller."""
+        seq_num = request.sequence_number
+        req = request.message
+        phase = getattr(request, 'phase', '')
+        # From here on: linearizable/2PC path only
+        is_noop = self.node._is_noop_request(req)
+        txn_key = None if is_noop else self.data.build_transaction_key(req)
+        if txn_key and txn_key in self.data.processed_transactions:
+            self.data.log(
+                f"Duplicate transaction detected for seq {seq_num}; dropping commit ({self.data.format_request_context(req)})"
+            )
+            self.node.record_request_event(
+                "COMMIT_DUPLICATE_DROPPED",
+                req,
+                sequence_number=seq_num,
+                extra={"verdict": self.data.processed_transactions[txn_key].get("verdict")},
+            )
+            return
+
+        # Get phase from accepted_proposals if not in CommitMessage
+        if not phase:
+            if seq_num in self.data.accepted_proposals:
+                _, _, phase = self.data.accepted_proposals[seq_num]
+                self.data.log(f"[TRACE] COMMIT handler: seq={seq_num} extracted phase='{phase}' from accepted_proposals")
+            else:
+                # COMMIT arrived before ACCEPT - determine phase from request and add to accepted_proposals
+                # This is safe in non-Byzantine Paxos: if leader sent COMMIT, quorum was already achieved
+                phase = self.node._determine_transaction_phase(req)
+                self.data.accepted_proposals[seq_num] = (request.ballot_number, req, phase)
+                self.data.log(f"[TRACE] COMMIT handler: seq={seq_num} NOT in accepted_proposals, determined phase='{phase}' and added to accepted_proposals")
+
+        # Store as dict with request and phase for 2PC support
+        self.data.committed_log[seq_num] = {"request": req, "phase": phase}
+        self.data.note_committed(seq_num)
+        self.data._reset_leader_timer()
+        self.data.log(f"[TRACE] Stored committed seq={seq_num} phase='{phase}'")
+
+        if txn_key:
+            entry = self.data.processed_transactions.setdefault(txn_key, {})
+            entry.setdefault("verdict", None)
+            entry["ballot"] = {
+                "term_id": request.ballot_number.term_id,
+                "node_id": request.ballot_number.node_id,
+            }
+            entry["sequence_number"] = seq_num
+            self.data.processed_transactions[txn_key] = entry
+
+        if self.data.timing or self.data.verbose:
+            self.node.record_request_event(
+                "COMMIT_RECORDED",
+                req,
+                sequence_number=seq_num,
+                extra={
+                    "ballot_term": request.ballot_number.term_id,
+                    "is_noop": is_noop,
+                },
+            )
+
+
     def Commit(self, request, context):
         try:
             # Isolate disabled, failed, or inactive nodes
@@ -2226,69 +2111,8 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
                 self.data._reset_leader_timer()
                 return consensus_pb2.Empty()
 
-            # From here on: linearizable/2PC path only
-            is_noop = self.node._is_noop_request(req)
-            txn_key = None if is_noop else self.data.build_transaction_key(req)
-            if txn_key and txn_key in self.data.processed_transactions:
-                self.data.log(
-                    f"Duplicate transaction detected for seq {seq_num}; dropping commit ({self.data.format_request_context(req)})"
-                )
-                self.node.record_request_event(
-                    "COMMIT_DUPLICATE_DROPPED",
-                    req,
-                    sequence_number=seq_num,
-                    extra={"verdict": self.data.processed_transactions[txn_key].get("verdict")},
-                )
-                return consensus_pb2.Empty()
-
-            # Get phase from accepted_proposals if not in CommitMessage
-            if not phase:
-                if seq_num in self.data.accepted_proposals:
-                    _, _, phase = self.data.accepted_proposals[seq_num]
-                    self.data.log(f"[TRACE] COMMIT handler: seq={seq_num} extracted phase='{phase}' from accepted_proposals")
-                else:
-                    # COMMIT arrived before ACCEPT - determine phase from request and add to accepted_proposals
-                    # This is safe in non-Byzantine Paxos: if leader sent COMMIT, quorum was already achieved
-                    phase = self.node._determine_transaction_phase(req)
-                    self.data.accepted_proposals[seq_num] = (request.ballot_number, req, phase)
-                    self.data.log(f"[TRACE] COMMIT handler: seq={seq_num} NOT in accepted_proposals, determined phase='{phase}' and added to accepted_proposals")
-
-            # Store as dict with request and phase for 2PC support
-            self.data.committed_log[seq_num] = {"request": req, "phase": phase}
-            self.data._reset_leader_timer()
-            self.data.log(f"Stored committed seq={seq_num} phase='{phase}'; checking execution order")
-
-            if txn_key:
-                entry = self.data.processed_transactions.setdefault(txn_key, {})
-                entry.setdefault("verdict", None)
-                entry["ballot"] = {
-                    "term_id": request.ballot_number.term_id,
-                    "node_id": request.ballot_number.node_id,
-                }
-                entry["sequence_number"] = seq_num
-                self.data.processed_transactions[txn_key] = entry
-
-            self.node.record_request_event(
-                "COMMIT_RECORDED",
-                req,
-                sequence_number=seq_num,
-                extra={
-                    "ballot_term": request.ballot_number.term_id,
-                    "is_noop": is_noop,
-                },
-            )
-
-            self.node._apply_commits_in_order()
-            executed_up_to = self.data.last_executed_sequence
-            if executed_up_to >= seq_num:
-                self.data.log(
-                    f"Executed committed seq={seq_num}; executed through seq={executed_up_to}"
-                )
-            else:
-                self.data.log(
-                    f"Commit pending execution for seq={seq_num}; executed through seq={executed_up_to}"
-                )
-
+            self._record_commit(request)
+            self.node._signal_execution()
             return consensus_pb2.Empty()
 
         except Exception as e:
@@ -2335,13 +2159,34 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
             if not self.data.is_active:
                 return consensus_pb2.Empty()
 
-            # If this node is currently leader, step down (split-brain prevention)
+            hb_ballot = request.ballot_number if request.HasField("ballot_number") else None
+            promised = self.data.promised_ballot
+
+            # A heartbeat from a ballot below what we promised comes from a stale leader
+            if hb_ballot is not None and promised is not None and self.node._is_higher_ballot(promised, hb_ballot):
+                self.data.log(
+                    f"Ignoring stale heartbeat from ballot ({hb_ballot.term_id}, {hb_ballot.node_id}); "
+                    f"promised ({promised.term_id}, {promised.node_id})"
+                )
+                return consensus_pb2.Empty()
+
             if self.data.is_leader:
-                self.data.log("Received heartbeat while leader - stepping down to prevent split-brain")
-                self.node._become_backup(None)  # Step down, leader unknown until NEW-VIEW arrives
+                if hb_ballot is None or self.node._is_higher_ballot(hb_ballot, self.data.current_ballot):
+                    self.data.log("Received heartbeat from a higher ballot while leader - stepping down")
+                    self.node._become_backup(hb_ballot.node_id if hb_ballot is not None else None)
+                else:
+                    return consensus_pb2.Empty()  # lower ballot than ours: ignore
+
+            if hb_ballot is not None:
+                # Learn (or re-learn) the leader, e.g. after missing its NEW-VIEW while disabled
+                self.data.known_leader_port = hb_ballot.node_id
+                if promised is None or self.node._is_higher_ballot(hb_ballot, promised):
+                    self.data.promised_ballot = consensus_pb2.BallotNumber(
+                        term_id=hb_ballot.term_id, node_id=hb_ballot.node_id
+                    )
+                self.data.settle_election_timeout()
 
             self.data._reset_leader_timer()
-            self.data.log("Received heartbeat; timer reset")
             return consensus_pb2.Empty()
         except Exception as e:
             self.data.log(f"Error handling heartbeat: {e}")
@@ -2629,16 +2474,13 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
                     self.data.log(f"Failed to create stub for leader {leader_port}: {e}")
                     return
 
-            try:
-                stub.Accepted(accepted_msg)
-                self.data.log(f"Sent ACCEPTED to leader {leader_port}")
-            except Exception as e:
-                self.data.log(f"Error sending ACCEPTED to {leader_port}: {e}")
+            self.node._rpc_async(stub.Accepted, accepted_msg, leader_port, "ACCEPTED")
+            self.data.log(f"Sent ACCEPTED to leader {leader_port}")
         except Exception as e:
             self.data.log(f"Error sending ACCEPTED: {e}")
 
     def _send_response_to_client(
-        self, request, ballot, verdict, sequence_number=None, note=None
+        self, request, ballot, verdict, sequence_number=None, note=None, batch=None
     ):
         # Handle 2PC phase responses:
         # - 2PC_PREPARE_*: Internal participant operation, skip response
@@ -2647,15 +2489,8 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
         client_id = request.client_id
 
         if client_id.startswith("2PC_PREPARE_"):
-            # Signal the pending verdict event so TwoPCPrepare RPC can respond
-            with self.data.pending_2pc_prepare_lock:
-                if client_id in self.data.pending_2pc_prepare_verdicts:
-                    entry = self.data.pending_2pc_prepare_verdicts[client_id]
-                    entry['verdict'] = verdict
-                    entry['event'].set()
-                    self.data.log(f"2PC PREPARE verdict signaled: client_id={client_id}, verdict={verdict}")
-                else:
-                    self.data.log(f"No pending event for 2PC PREPARE: {client_id}")
+            # Internal participant entry: hand the verdict to the waiting TwoPCPrepare RPC
+            self._signal_prepare_verdict(client_id, verdict)
             return
         elif client_id.startswith("2PC_COMMIT_"):
             # Extract original client_id from txn_id
@@ -2714,6 +2549,9 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
         )
 
         response_msg = consensus_pb2.ResponseMessage(result=result)
+        if batch is not None:
+            batch.append(response_msg)  # sent by _flush_responses in one RPC
+            return
         seq = sequence_number
         if seq is None and hasattr(request, "sequence_number"):
             seq = request.sequence_number
@@ -2726,35 +2564,77 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
             return
 
         note_suffix = f" [{note}]" if note else ""
-        try:
-            stub.Response(response_msg)
-            context = self.data.format_request_context(request)
-            self.data.log(
-                f"Sent response to client {request.client_id}{seq_info}: {verdict}{note_suffix} ({context})"
-            )
-        except Exception as exc:
-            # If response fails (e.g., channel inactive), retry with fresh channel
-            self.data.log(
-                f"Failed to send response to client {request.client_id}{seq_info}: {exc}, retrying with fresh channel..."
-            )
+        client_id = request.client_id
+        context = self.data.format_request_context(request)
+
+        def _on_done(fut):
             try:
-                # Close stale channel and create fresh one
+                fut.result()
+                self.data.log(f"Sent response to client {client_id}{seq_info}: {verdict}{note_suffix} ({context})")
+                return
+            except Exception as exc:
+                self.data.log(f"Failed to send response to client {client_id}{seq_info}: {exc}, retrying with fresh channel...")
+            try:
                 self.node.close_client_stub()
-                stub = self.node.get_client_stub()
-                if stub:
-                    stub.Response(response_msg)
-                    context = self.data.format_request_context(request)
-                    self.data.log(
-                        f"Sent response to client {request.client_id}{seq_info} (retry succeeded): {verdict}{note_suffix} ({context})"
-                    )
+                fresh = self.node.get_client_stub()
+                if fresh:
+                    fresh.Response(response_msg, timeout=2.0)
+                    self.data.log(f"Sent response to client {client_id}{seq_info} (retry succeeded): {verdict}{note_suffix}")
                 else:
-                    self.data.log(
-                        f"Failed to create fresh client stub for {request.client_id}{seq_info}"
-                    )
+                    self.data.log(f"Failed to create fresh client stub for {client_id}{seq_info}")
             except Exception as retry_exc:
-                self.data.log(
-                    f"Retry failed for {request.client_id}{seq_info}: {retry_exc}"
-                )
+                self.data.log(f"Retry failed for {client_id}{seq_info}: {retry_exc}")
+
+        try:
+            stub.Response.future(response_msg, timeout=2.0).add_done_callback(_on_done)
+        except Exception as exc:
+            self.data.log(f"Failed to start response RPC for {client_id}{seq_info}: {exc}")
+
+    def _flush_responses(self, batch):
+        """Send the accumulated client replies as one RPC (falls back to single
+        replies for a client that only implements Response)."""
+        if not batch:
+            return
+        responses = list(batch)
+        batch.clear()
+        stub = self.node.get_client_stub()
+        if stub is None:
+            self.data.log(f"Unable to send {len(responses)} responses (no client stub)")
+            return
+        message = consensus_pb2.ResponseBatchMessage(responses=responses)
+
+        def _send_singly(target):
+            for r in responses:
+                try:
+                    target.Response.future(r, timeout=2.0)
+                except Exception as e:
+                    self.data.log(f"Single response send failed: {e}")
+
+        def _on_done(fut):
+            try:
+                fut.result()
+                self.data.log(f"Sent {len(responses)} responses in one batch")
+                return
+            except grpc.RpcError as exc:
+                if exc.code() == grpc.StatusCode.UNIMPLEMENTED:
+                    _send_singly(stub)
+                    return
+                self.data.log(f"Response batch failed: {exc.code()}; retrying with fresh channel")
+            except Exception as exc:
+                self.data.log(f"Response batch failed: {exc}; retrying with fresh channel")
+            try:
+                self.node.close_client_stub()
+                fresh = self.node.get_client_stub()
+                if fresh:
+                    fresh.ResponseBatch(message, timeout=2.0)
+                    self.data.log(f"Response batch retry succeeded ({len(responses)})")
+            except Exception as retry_exc:
+                self.data.log(f"Response batch retry failed: {retry_exc}")
+
+        try:
+            stub.ResponseBatch.future(message, timeout=2.0).add_done_callback(_on_done)
+        except Exception as exc:
+            self.data.log(f"Failed to start response batch RPC: {exc}")
 
     def _respond_with_cached_result(self, request, cached_entry):
         if not cached_entry:
@@ -2789,10 +2669,10 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
             request, ballot, verdict, sequence_number=seq, note="cached"
         )
 
-    def _commit_sequence(self, seq, message, ballot):
+    def _commit_sequence(self, seq, message, ballot, broadcast=True):
         if seq in self.data.committed_log:
             self.data.log(f"Seq {seq} already committed; skipping recommit")
-            return
+            return None
 
         # Get phase from accepted_proposals if available
         phase = ''
@@ -2801,11 +2681,13 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
 
         # Store as dict with request and phase for 2PC support
         self.data.committed_log[seq] = {"request": message, "phase": phase}
+        self.data.note_committed(seq)
+        self.data.pending_accepts.pop(seq, None)
 
         is_noop = self.node._is_noop_request(message)
         self.data.placeholder_sequences.discard(seq)
 
-        txn_key = None if is_noop else self.data.build_transaction_key(message)
+        txn_key = None if is_noop else (self.data.seq_txn_key.get(seq) or self.data.build_transaction_key(message))
         if txn_key:
             entry = self.data.processed_transactions.setdefault(txn_key, {})
             entry["ballot"] = {
@@ -2818,12 +2700,13 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
 
         if self.data.is_leader and not is_noop:
             self.node._pending_client_responses[seq] = True
-            self.node.record_request_event(
-                "LEADER_COMMIT_RECORDED",
-                message,
-                sequence_number=seq,
-                extra={"ballot_term": ballot.term_id},
-            )
+            if self.data.timing or self.data.verbose:
+                self.node.record_request_event(
+                    "LEADER_COMMIT_RECORDED",
+                    message,
+                    sequence_number=seq,
+                    extra={"ballot_term": ballot.term_id},
+                )
         elif is_noop:
             self.node.record_request_event(
                 "NOOP_COMMIT_RECORDED",
@@ -2838,26 +2721,22 @@ class PaxosServiceImplementation(consensus_pb2_grpc.PaxosServiceServicer):
             message=message,
             phase=phase  # Include phase for 2PC/consistency level routing
         )
+        if not broadcast:
+            return commit_msg
         for port, stub in self.node.peer_stubs.items():
-            try:
-                stub.Commit(commit_msg)
-            except Exception as e:
-                self.data.log(f"Error sending COMMIT to {port}: {e}")
+            self.node._rpc_async(stub.Commit, commit_msg, port, "COMMIT")
 
-        self.node._apply_commits_in_order()
-        executed_up_to = self.data.last_executed_sequence
-        if executed_up_to >= seq:
-            self.data.log(
-                f"Committed seq={seq}; executed through seq={executed_up_to}"
-            )
-        else:
-            self.data.log(
-                f"Committed seq={seq}; awaiting ordered execution (executed through {executed_up_to})"
-            )
+        self.data.log(f"[TRACE] Committed seq={seq}; execution scheduled")
+        self.node._signal_execution()
+        return commit_msg
 
 
 class StableLeaderPaxosNode:
     """Enhanced Stable Leader Paxos Node with database and 2PC support"""
+
+    # A committed-log gap older than this is fetched from peers (a lost COMMIT);
+    # younger gaps are just in-flight consensus messages.
+    GAP_CATCHUP_AFTER = 0.5
 
     def __init__(self, node_id, port, cluster_id, other_node_ports, leader_port=None,
                  checkpoint_period=CHECKPOINT_PERIOD, enable_log_trimming=False, db_config=None):
@@ -2877,6 +2756,9 @@ class StableLeaderPaxosNode:
         self._pending_client_responses = {}
         self._commit_lock = threading.Lock()
         self._catchup_in_progress = False
+        self._election_thread = None
+        self._exec_signal = threading.Event()
+        self._batch_verdicts = {}  # seq -> verdict computed by a batched execution
 
         # Set initial leader
         self.data.is_leader = False
@@ -2933,7 +2815,6 @@ class StableLeaderPaxosNode:
             balances = {}
             # For now, we'll capture a snapshot of known accounts
             # TODO: Implement proper balance snapshot from database
-            # balances_sample = self.data._run_async(self.data.state_store.get_balance(1))  # Example (commented out)
 
             # Create checkpoint using checkpoint manager
             checkpoint = self.data.checkpoint_manager.generate_checkpoint(
@@ -2957,10 +2838,7 @@ class StableLeaderPaxosNode:
 
             # Broadcast to all nodes
             for port, stub in self.peer_stubs.items():
-                try:
-                    stub.Checkpoint(checkpoint_msg)
-                except Exception as e:
-                    self.data.log(f"Failed to send checkpoint to {port}: {e}")
+                self._rpc_async(stub.Checkpoint, checkpoint_msg, port, "CHECKPOINT")
 
             # Apply to self
             self._apply_checkpoint(checkpoint_msg)
@@ -2993,7 +2871,7 @@ class StableLeaderPaxosNode:
 
             # Apply checkpoint to database
             for account_id, balance in checkpoint_msg.account_balances.items():
-                self.data._run_async(self.data.state_store.update_balance(account_id, balance))
+                self.data.state_store.update_balance(int(account_id), balance)
 
             self.data.log(
                 f"CHECKPOINT_APPLIED seq={seq_num}, balances={dict(checkpoint_msg.account_balances)}"
@@ -3048,13 +2926,14 @@ class StableLeaderPaxosNode:
             return
         self.data.is_enabled = False
         if self.data.is_leader:
-            self._become_backup(self.data.known_leader_port or self.data.port)
+            self._become_backup(None)
         self.data.log("Node disabled")
 
     def enable_node(self):
         was_enabled = self.data.is_enabled
         self.data.is_enabled = True
         self.data._reset_leader_timer()
+        self._ensure_election_timer_thread()
         self.data.pending_no_leader_requests.clear()
         self._synchronize_next_sequence()
 
@@ -3089,6 +2968,7 @@ class StableLeaderPaxosNode:
             return
         self.data.is_failed = False
         self.data._reset_leader_timer()
+        self._ensure_election_timer_thread()
         self._catch_up_from_cluster()
         self._synchronize_next_sequence()
         self.data.fail_hold_set = None
@@ -3106,7 +2986,7 @@ class StableLeaderPaxosNode:
             try:
                 balances = checkpoint.get('account_balances', {})
                 for account_id, balance in balances.items():
-                    self.data._run_async(self.data.state_store.update_balance(account_id, balance))
+                    self.data.state_store.update_balance(int(account_id), balance)
                 self.data.log(
                     f"Node initialized from checkpoint: seq={checkpoint.get('sequence_number', 0)}, "
                     f"{len(balances)} accounts"
@@ -3155,34 +3035,32 @@ class StableLeaderPaxosNode:
         if not self.data.is_enabled or self.data.is_failed:
             return
 
+        response_batch = []  # client replies produced by this pass, sent in one RPC
         for retry in range(2):
             needs_catchup = False
 
             with self._commit_lock:
-                max_committed_seq = max(self.data.committed_log.keys(), default=0)
+                max_committed_seq = self.data.max_committed_seq
                 while True:
                     next_seq = self.data.last_executed_sequence + 1
                     entry = self.data.committed_log.get(next_seq)
                     if entry is None:
                         if next_seq <= max_committed_seq:
-                            noop_request = self._make_noop_request(next_seq)
-                            # NOOP requests have no phase
-                            self.data.committed_log[next_seq] = {"request": noop_request, "phase": ""}
-                            max_committed_seq = max(max_committed_seq, next_seq)
-                            self.record_request_event(
-                                "NOOP_BACKFILL_PLACEHOLDER",
-                                noop_request,
-                                sequence_number=next_seq,
-                                extra={"reason": "gap_detected_triggering_catchup"},
-                            )
-                            self.data.log(
-                                f"Gap detected at seq={next_seq}, backfilled placeholder, will attempt catch-up"
-                            )
-                            self.data.placeholder_sequences.add(next_seq)
-                            needs_catchup = True
-                            break
-                        else:
-                            break
+                            # A later sequence is committed but this one is not yet. With
+                            # asynchronous ACCEPT/COMMIT delivery that is normal for a few
+                            # milliseconds, so wait. Only a gap that stays open is fetched
+                            # from the peers (a lost COMMIT); it is never filled with a
+                            # NOOP here, that belongs to the new leader's NEW-VIEW alone.
+                            now = time.time()
+                            first_seen = self.data.gap_seen_at.setdefault(next_seq, now)
+                            if now - first_seen >= self.GAP_CATCHUP_AFTER:
+                                self.data.log(
+                                    f"Gap at seq={next_seq} open for {now - first_seen:.1f}s; fetching from peers"
+                                )
+                                self.data.gap_seen_at[next_seq] = now  # rate-limit attempts
+                                needs_catchup = True
+                        break
+                    self.data.gap_seen_at.pop(next_seq, None)
 
                     request = entry.get("request") if isinstance(entry, dict) else entry
                     # Extract phase for 2PC support
@@ -3198,7 +3076,9 @@ class StableLeaderPaxosNode:
                         continue
 
                     is_noop = self._is_noop_request(request)
-                    txn_key = None if is_noop else self.data.build_transaction_key(request)
+                    txn_key = None if is_noop else (
+                        self.data.seq_txn_key.get(next_seq) or self.data.build_transaction_key(request)
+                    )
                     processed_entry = (
                         self.data.processed_transactions.get(txn_key) if txn_key else None
                     )
@@ -3212,138 +3092,14 @@ class StableLeaderPaxosNode:
                         if is_noop:
                             verdict = "noop"
                         else:
-                            # LOCK RETRY: If locks weren't acquired during ACCEPT, retry now
-                            try:
-                                sender_id = int(request.transaction.sender_id)
-                                receiver_id = int(request.transaction.receiver_id)
-                                amount = request.transaction.amount
-                                timestamp = request.timestamp
-
-                                # Generate deterministic txn_id (same as ACCEPT handler)
-                                # For 2PC transactions, extract the embedded txn_id to ensure consistency
-                                # with participant PREPARE/COMMIT/ABORT logic
-                                client_id = request.client_id
-                                if client_id.startswith("2PC_PREPARE_"):
-                                    txn_id = client_id[len("2PC_PREPARE_"):]
-                                elif client_id.startswith("2PC_COMMIT_"):
-                                    txn_id = client_id[len("2PC_COMMIT_"):]
-                                elif client_id.startswith("2PC_ABORT_"):
-                                    txn_id = client_id[len("2PC_ABORT_"):]
-                                else:
-                                    # Non-2PC transaction: simple deterministic txn_id
-                                    txn_id = f"{client_id}_{timestamp}"
-
-                                # Check if this transaction needs locks and doesn't have them
-                                sender_cluster = ClusterConfig.get_cluster_for_account(sender_id)
-                                receiver_cluster = ClusterConfig.get_cluster_for_account(receiver_id)
-                                accounts_to_lock = []
-                                if sender_cluster == self.data.cluster_id:
-                                    accounts_to_lock.append(sender_id)
-                                if receiver_cluster == self.data.cluster_id and receiver_id != sender_id:
-                                    accounts_to_lock.append(receiver_id)
-
-                                if accounts_to_lock:
-                                    # Check if locks already held (acquired during ACCEPT)
-                                    locks_held = all(
-                                        self.data.lock_manager.is_locked_by(acc, txn_id)
-                                        for acc in accounts_to_lock
-                                    )
-
-                                    if not locks_held:
-                                        # Locks not acquired during ACCEPT - retry with brief wait
-                                        self.data.log(f"[LOCK RETRY] Attempting to acquire locks for {txn_id} at execution time")
-                                        lock_acquired = False
-                                        for attempt in range(20):  # Try for ~2 seconds
-                                            lock_acquired = self.data.lock_manager.try_acquire_locks(
-                                                accounts_to_lock, txn_id
-                                            )
-                                            if lock_acquired:
-                                                self.data.log(f"[LOCK RETRY] Acquired locks for {txn_id} on attempt {attempt + 1}")
-
-                                                # Now WAL log the before-state
-                                                before_state = {}
-                                                for account_id in accounts_to_lock:
-                                                    balance = self.data._run_async(self.data.state_store.get_balance(account_id))
-                                                    if balance is None:
-                                                        balance = 10
-                                                    before_state[account_id] = balance
-                                                self.data.wal_manager.log_before_state(
-                                                    txn_id, accounts_to_lock, before_state
-                                                )
-                                                self.data.log(f"[WAL] Logged before-state for {txn_id}: {before_state}")
-                                                break
-                                            time.sleep(0.1)
-
-                                        if not lock_acquired:
-                                            # Still can't get locks after retries - abort (lock conflict, not balance issue)
-                                            lock_holder = None
-                                            for acc in accounts_to_lock:
-                                                holder = self.data.lock_manager.get_lock_holder(acc)
-                                                if holder and holder != txn_id:
-                                                    lock_holder = f"account {acc} locked by {holder}"
-                                                    break
-                                            self.data.log(f"[LOCK CONFLICT] Failed to acquire locks for {txn_id} after {attempt + 1} attempts ({lock_holder})")
-                                            verdict = "aborted"
-                            except (ValueError, AttributeError) as e:
-                                # Not a valid transaction, skip lock retry
-                                pass
-
-                            # Execute transaction (if verdict not already set to failure)
+                            verdict = self._batch_verdicts.pop(next_seq, None)
+                            if verdict is None and phase == "":
+                                # Execute the run of consecutive intra-shard entries that
+                                # starts here in one database round trip.
+                                self._execute_intra_shard_run(next_seq)
+                                verdict = self._batch_verdicts.pop(next_seq, None)
                             if verdict is None:
-                                # Pass full request for deterministic txn_id generation in 2PC
-                                verdict = self.data.execute_transaction_sync(request.transaction, phase, request)
-
-                            # LOCK RELEASE & WAL CLEANUP: Release locks and clear WAL after execution
-                            # Generate same deterministic txn_id used in ACCEPT handler
-                            try:
-                                sender_id = int(request.transaction.sender_id)
-                                receiver_id = int(request.transaction.receiver_id)
-                                amount = request.transaction.amount
-                                timestamp = request.timestamp
-                                client_id = request.client_id
-
-                                # Same logic as ACCEPT handler for txn_id generation
-                                if client_id.startswith("2PC_PREPARE_"):
-                                    txn_id = client_id[len("2PC_PREPARE_"):]
-                                elif client_id.startswith("2PC_COMMIT_"):
-                                    txn_id = client_id[len("2PC_COMMIT_"):]
-                                elif client_id.startswith("2PC_ABORT_"):
-                                    txn_id = client_id[len("2PC_ABORT_"):]
-                                else:
-                                    # Non-2PC: simple deterministic txn_id
-                                    txn_id = f"{client_id}_{timestamp}"
-
-                                # Clear WAL entry based on verdict
-                                if verdict == "success":
-                                    # Transaction succeeded - commit WAL
-                                    self.data.wal_manager.commit(txn_id)
-                                    self.data.log(
-                                        f"[WAL] Committed (cleared) WAL entry for {txn_id}"
-                                    )
-                                else:
-                                    # Transaction failed - rollback using WAL
-                                    self.data.wal_manager.rollback(txn_id, self.data.state_store)
-                                    self.data.log(
-                                        f"[WAL] Rolled back WAL entry for {txn_id}"
-                                    )
-
-                                # Release locks for this transaction (CRITICAL: must happen for both success AND failure!)
-                                # EXCEPT for 2pc_pending: coordinator must retain sender lock until COMMIT/ABORT
-                                # EXCEPT for 2PC_PREPARE_: participant must retain receiver lock until COMMIT/ABORT
-                                is_participant_prepare = client_id.startswith("2PC_PREPARE_")
-                                if verdict != "2pc_pending" and not is_participant_prepare:
-                                    self.data.lock_manager.release_all_transaction_locks(txn_id)
-                                    self.data.log(
-                                        f"[LOCK] Released locks for {txn_id} after execution (verdict={verdict})"
-                                    )
-                                else:
-                                    reason = "coordinator 2pc_pending" if verdict == "2pc_pending" else "participant PREPARE"
-                                    self.data.log(
-                                        f"[LOCK] Retained locks for {txn_id} ({reason}, will release on COMMIT/ABORT)"
-                                    )
-                            except (ValueError, AttributeError):
-                                # Not a valid transaction, skip lock release and WAL cleanup
-                                pass
+                                verdict = self._execute_entry(request, phase)
                         if verdict == "skip":
                             # Skip: do not cache result or send response; client will retry
                             self.data.log(f"[SKIP] Skipped txn {txn_key}, no response will be sent")
@@ -3360,6 +3116,7 @@ class StableLeaderPaxosNode:
                             processed_entry["sequence_number"] = next_seq
                             self.data.processed_transactions[txn_key] = processed_entry
                             self.data.placeholder_sequences.discard(next_seq)
+                            self.data.inflight_requests.discard(txn_key)
                     elif processed_entry:
                         processed_entry["sequence_number"] = next_seq
 
@@ -3398,16 +3155,150 @@ class StableLeaderPaxosNode:
                             else self.data.port,
                         )
                         self.service_impl._send_response_to_client(
-                            request, ballot, verdict, sequence_number=next_seq, note="committed"
+                            request, ballot, verdict, sequence_number=next_seq, note="committed",
+                            batch=response_batch,
                         )
-
-                    if self.data.placeholder_sequences:
-                        needs_catchup = True
+                        if len(response_batch) >= self.RESPONSE_BATCH_MAX:
+                            self.service_impl._flush_responses(response_batch)
 
             if needs_catchup and self.data.is_enabled and not self.data.is_failed:
                 self._catch_up_from_cluster()
             else:
                 break
+
+        self.service_impl._flush_responses(response_batch)
+
+    # ===== Entry execution with locks and WAL =====
+
+    EXEC_BATCH_MAX = 64  # intra-shard entries applied per database round trip
+    RESPONSE_BATCH_MAX = 64  # client replies per RPC
+
+    def _execute_intra_shard_run(self, start_seq):
+        """Apply the run of consecutive committed intra-shard entries starting at
+        start_seq with one database call; verdicts land in self._batch_verdicts.
+
+        Falls back silently (nothing recorded) if the run is empty or the call fails,
+        in which case the caller executes the entry on its own.
+        """
+        data = self.data
+        run, keys = [], set()
+        seq = start_seq
+        while len(run) < self.EXEC_BATCH_MAX:
+            entry = data.committed_log.get(seq)
+            if entry is None:
+                break
+            req = entry.get("request") if isinstance(entry, dict) else entry
+            phase = entry.get("phase", "") if isinstance(entry, dict) else ""
+            if req is None or phase != "" or self._is_noop_request(req):
+                break
+            key = data.seq_txn_key.get(seq) or data.build_transaction_key(req)
+            processed = data.processed_transactions.get(key)
+            if key in keys or (processed and processed.get("verdict") is not None):
+                break  # duplicate of an earlier entry: leave it to the per-entry path
+            try:
+                item = (int(req.transaction.sender_id), int(req.transaction.receiver_id), req.transaction.amount)
+            except (ValueError, AttributeError):
+                break
+            run.append((seq, req, item))
+            keys.add(key)
+            seq += 1
+        if not run:
+            return
+
+        t0 = time.perf_counter()
+        txn_ids = []
+        for seq, req, _ in run:
+            txn_id = data.txn_id_for_request(req)
+            accounts = self._accounts_in_my_cluster(req)
+            if accounts and not data.lock_manager.try_acquire_locks(accounts, txn_id):
+                data.lock_manager.force_acquire_locks(accounts, txn_id)
+            txn_ids.append(txn_id)
+        try:
+            results = data.state_store.transfer_batch([item for _, _, item in run])
+        except Exception as e:
+            data.log(f"[EXEC] Batched transfer failed ({e}); falling back to per-entry execution")
+            for txn_id in txn_ids:
+                data.lock_manager.release_all_transaction_locks(txn_id)
+            return
+        for (seq, req, item), txn_id, (ok, reason) in zip(run, txn_ids, results):
+            verdict = "success" if ok else "failure"
+            if ok:
+                data.log(f"[TRACE] Intra-shard SUCCESS: {item[0]}->{item[1]}:{item[2]}")
+            else:
+                data.log(f"[TRACE] Intra-shard FAILED: {item[0]}->{item[1]}:{item[2]} ({reason})")
+            self._finish_entry(txn_id, "", verdict)
+            self._batch_verdicts[seq] = verdict
+        data.timers["batch_execute"] += time.perf_counter() - t0
+        data.timers["batch_entries"] += len(run)
+        data.timer_count += len(run)
+        if data.timing and data.timer_count % 100 < len(run):
+            n = data.timer_count
+            data.log("[TIMING] per-entry ms over %d entries: %s" % (
+                n, " ".join(f"{k}={v * 1000 / n:.2f}" for k, v in sorted(data.timers.items()))))
+
+    def _execute_entry(self, request, phase):
+        """Execute one committed entry: take locks, record the WAL before-state, apply
+        the transaction, then release or retain locks/WAL depending on the 2PC phase."""
+        data = self.data
+        timers = data.timers
+        t0 = time.perf_counter()
+        txn_id = data.txn_id_for_request(request)
+        accounts = self._accounts_in_my_cluster(request)
+
+        if accounts and phase in ("", "P"):
+            # The leader already holds these locks from ACCEPT time. Replicas apply the
+            # committed order, so a conflicting local lock can only be stale: evict it.
+            if not data.lock_manager.try_acquire_locks(accounts, txn_id):
+                holders = {acc: data.lock_manager.get_lock_holder(acc) for acc in accounts}
+                data.log(f"[LOCK] Evicting stale holders {holders} for {txn_id} (applying committed order)")
+                data.lock_manager.force_acquire_locks(accounts, txn_id)
+            t1 = time.perf_counter(); timers["lock"] += t1 - t0
+            # The WAL only ever undoes a 2PC PREPARE; an intra-shard transfer is a
+            # single atomic statement that is never rolled back, so skip it there.
+            if phase == "P" and not data.wal_manager.has_entry(txn_id):
+                before_state = data.state_store.get_balances(accounts) or {}
+                t2 = time.perf_counter(); timers["wal_read"] += t2 - t1
+                data.wal_manager.log_before_state(txn_id, accounts, before_state)
+                data.log(f"[TRACE] Logged before-state for {txn_id}: {before_state}")
+                t1 = time.perf_counter(); timers["wal_persist"] += t1 - t2
+            t0 = t1
+
+        verdict = data.execute_transaction_sync(request.transaction, phase, request)
+        t3 = time.perf_counter(); timers["execute"] += t3 - t0
+        self._finish_entry(txn_id, phase, verdict)
+        timers["finish"] += time.perf_counter() - t3
+        data.timer_count += 1
+        if data.timing and data.timer_count % 100 == 0:
+            n = data.timer_count
+            data.log("[TIMING] per-entry ms over %d entries: %s" % (
+                n, " ".join(f"{k}={v * 1000 / n:.2f}" for k, v in sorted(timers.items()))))
+        return verdict
+
+    def _finish_entry(self, txn_id, phase, verdict):
+        """Release or retain locks and WAL after an entry executed."""
+        data = self.data
+        if phase == "P" and verdict in ("success", "2pc_pending"):
+            data.log(f"[TRACE] Retained locks and WAL for {txn_id} until COMMIT/ABORT")
+            return
+        if phase == "A":
+            self._wal_restore(txn_id)
+        else:
+            # COMMIT, a completed intra-shard transfer, or a PREPARE that changed nothing
+            data.wal_manager.commit(txn_id)
+        data.lock_manager.release_all_transaction_locks(txn_id)
+        data.log(f"[TRACE] Released locks for {txn_id} (phase='{phase}', verdict={verdict})")
+
+    def _wal_restore(self, txn_id):
+        """Undo a transaction from its WAL before-state (used for 2PC ABORT)."""
+        data = self.data
+
+        def apply(account_id, balance):
+            data.state_store.update_balance(account_id, balance)
+
+        if data.wal_manager.rollback(txn_id, apply=apply):
+            data.log(f"[WAL] Restored before-state for {txn_id}")
+        else:
+            data.log(f"[WAL] No WAL entry for {txn_id}; nothing to undo")
 
     def _synchronize_next_sequence(self):
         max_committed = max(self.data.committed_log.keys(), default=0)
@@ -3447,7 +3338,7 @@ class StableLeaderPaxosNode:
 
     def start_server(self):
         try:
-            self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=20))
+            self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=64))
             consensus_pb2_grpc.add_PaxosServiceServicer_to_server(
                 self.service_impl, self.server
             )
@@ -3462,6 +3353,13 @@ class StableLeaderPaxosNode:
                 target=self._process_queued_requests, daemon=True
             )
             self._request_worker.start()
+
+            # Committed entries are executed on one dedicated thread instead of the
+            # gRPC handler threads, so consensus messages are answered immediately.
+            self._execution_thread = threading.Thread(
+                target=self._execution_worker, daemon=True, name="execute"
+            )
+            self._execution_thread.start()
 
             # Causal queue workers - multiple workers for true parallelism across clients
             # Each worker handles a subset of clients based on hash(client_id) % num_workers
@@ -3488,7 +3386,7 @@ class StableLeaderPaxosNode:
                 worker.start()
                 self._eventual_queue_workers.append(worker)
 
-            threading.Thread(target=self._election_timer, daemon=True).start()
+            self._ensure_election_timer_thread()
             threading.Thread(target=self._background_tasks, daemon=True).start()
             threading.Thread(target=self._periodic_state_save, daemon=True).start()
 
@@ -3507,7 +3405,7 @@ class StableLeaderPaxosNode:
             self.data.is_active = False
             self.data.save_state()
 
-            # Close database connection
+            # Close database connections
             try:
                 self.data.state_store.close()
             except Exception as e:
@@ -3515,6 +3413,7 @@ class StableLeaderPaxosNode:
 
             self.server.stop(grace=5)
         self.close_client_stub()
+        self.data.flush_logs()
 
     def _background_tasks(self):
         while self.data.is_active:
@@ -3530,14 +3429,18 @@ class StableLeaderPaxosNode:
             time.sleep(30)
 
     def _periodic_state_save(self):
-        """Periodically save state to disk"""
+        """Flush the logs every second and save node state once a minute."""
+        ticks = 0
         while self.data.is_active:
             try:
-                self.data.save_state()
-                time.sleep(60)
+                time.sleep(1)
+                self.data.flush_logs()
+                ticks += 1
+                if ticks % 60 == 0:
+                    self.data.save_state()
             except Exception as e:
                 self.data.log(f"State save error: {e}")
-                time.sleep(60)
+                time.sleep(1)
 
     # ===== Leader heartbeat =====
 
@@ -3546,13 +3449,11 @@ class StableLeaderPaxosNode:
         while self.data.is_active and self.data.is_leader and self.data.is_enabled and not self.data.is_failed:
             try:
                 self.data._reset_leader_timer()
-                heartbeat_msg = consensus_pb2.HeartbeatMessage()
+                heartbeat_msg = consensus_pb2.HeartbeatMessage(ballot_number=self.data.current_ballot)
                 for port, stub in self.peer_stubs.items():
                     if port != self.data.port:
-                        try:
-                            stub.Heartbeat(heartbeat_msg)
-                        except Exception as e:
-                            self.data.log(f"Heartbeat to {port} failed: {e}")
+                        self._rpc_async(stub.Heartbeat, heartbeat_msg, port, "Heartbeat", timeout=1.0)
+                self._resend_pending_accepts()
                 interval = max(self.data.leader_timeout / 2000.0, 0.05)
                 time.sleep(interval)
             except Exception as e:
@@ -3576,6 +3477,22 @@ class StableLeaderPaxosNode:
             )
             self._heartbeat_thread.start()
 
+    def _resend_pending_accepts(self, max_age=1.0):
+        """Re-broadcast ACCEPTs that never reached a quorum (e.g. backups were down)."""
+        now = time.time()
+        stale = [
+            seq for seq, sent in list(self.data.pending_accepts.items())
+            if now - sent >= max_age and seq not in self.data.committed_log
+        ]
+        for seq in sorted(stale):
+            proposal = self.data.accepted_proposals.get(seq)
+            if proposal is None:
+                self.data.pending_accepts.pop(seq, None)
+                continue
+            _, request, _ = proposal
+            self.data.log(f"Re-sending ACCEPT for uncommitted seq={seq}")
+            self._send_accept_to_backups(seq, request)
+
     # ===== Leader election =====
 
     def _election_timer(self):
@@ -3598,6 +3515,48 @@ class StableLeaderPaxosNode:
                 if can_send and not processed and not recent_foreign_prepare:
                     self._start_prepare()
             time.sleep(0.01)
+
+    def _ensure_election_timer_thread(self):
+        """(Re)start the election timer; the loop exits while the node is disabled or failed."""
+        if self._election_thread is None or not self._election_thread.is_alive():
+            self._election_thread = threading.Thread(target=self._election_timer, daemon=True)
+            self._election_thread.start()
+
+    def _signal_execution(self):
+        self._exec_signal.set()
+
+    def _execution_worker(self):
+        """Apply committed entries in order whenever a commit is signaled."""
+        while self.data.is_active:
+            self._exec_signal.wait(timeout=0.2)
+            self._exec_signal.clear()
+            try:
+                before = self.data.last_executed_sequence
+                t0 = time.perf_counter()
+                self._apply_commits_in_order()
+                # "apply_total" includes everything around _execute_entry: events,
+                # responses, checkpoints, cached-verdict handling.
+                self.data.timers["apply_total"] += time.perf_counter() - t0
+                self.data.timers["apply_entries"] += self.data.last_executed_sequence - before
+            except Exception as e:
+                self.data.log(f"[EXEC] Error applying commits: {e}")
+
+    def _rpc_async(self, method, message, port, what, timeout=2.0):
+        """Fire an RPC without waiting for it; failures are only logged."""
+        try:
+            future = method.future(message, timeout=timeout)
+        except Exception as e:
+            self.data.log(f"Error sending {what} to {port}: {e}")
+            return None
+
+        def _done(f):
+            try:
+                f.result()
+            except Exception as e:
+                self.data.log(f"{what} to {port} failed: {e}")
+
+        future.add_done_callback(_done)
+        return future
 
     def _start_prepare(self):
         if not self.data.is_enabled or self.data.is_failed:
@@ -3641,55 +3600,87 @@ class StableLeaderPaxosNode:
 
     # ===== Request processing =====
 
+    BATCH_MAX = 64  # requests sequenced together into one ACCEPT batch
+    BATCH_LINGER = 0.002  # seconds to wait for more requests when a batch is small
+    BATCH_LINGER_BELOW = 16  # linger only when fewer requests than this are queued
+
     def _process_queued_requests(self):
-        import sys
         import queue
-        print(f"[node_{self.data.port}] [DEBUG] Request processing thread STARTED, is_active={self.data.is_active}", file=sys.stderr, flush=True)
-        self.data.log("[DEBUG] Request processing thread started")
+        self.data.log("Request processing thread started")
         while self.data.is_active:
             try:
-                request = self.data.client_request_queue.get(timeout=1)
-                self.data.log(f"[DEBUG] Dequeued request: {request.client_id}")
-
-                if not self.data.is_enabled:
-                    self.data.log("Node disabled; dropping queued client request")
-                    self.record_request_event("DROPPED_DISABLED", request)
-                    self.data.client_request_queue.task_done()
-                    continue
-                if self.data.is_failed:
-                    self.data.client_request_queue.put(request)
-                    self.data.client_request_queue.task_done()
-                    time.sleep(0.05)
-                    continue
-
-                txn_key = self.data.build_transaction_key(request)
-                if txn_key and txn_key in self.data.processed_transactions:
-                    cached = self.data.processed_transactions[txn_key]
-                    self.data.pending_no_leader_requests.discard(txn_key)
-                    self.data.record_request_event(
-                        "SKIPPED_DUPLICATE_IN_QUEUE",
-                        request,
-                        extra={"verdict": cached.get("verdict")},
-                    )
-                    self.service_impl._respond_with_cached_result(request, cached)
-                    self.data.client_request_queue.task_done()
-                    continue
-
-                self.data.log(f"[DEBUG] Processing request, is_leader={self.data.is_leader}")
-                if self.data.is_leader:
-                    self._handle_request_as_leader(request)
-                else:
-                    self._forward_request_to_leader(request)
-
-                self.data.client_request_queue.task_done()
+                first = self.data.client_request_queue.get(timeout=1)
             except queue.Empty:
-                # Normal timeout - queue is empty, just continue
                 continue
-            except Exception as e:
-                import traceback
-                self.data.log(f"[ERROR] Exception in request processing loop: {e}")
-                self.data.log(f"[ERROR] Traceback: {traceback.format_exc()}")
-                continue
+            # Take whatever else is already queued so one ACCEPT batch carries it all;
+            # under light load the batch is a single request and adds no delay.
+            items = [first]
+
+            def drain():
+                while len(items) < self.BATCH_MAX:
+                    try:
+                        items.append(self.data.client_request_queue.get_nowait())
+                    except queue.Empty:
+                        break
+
+            def flatten():
+                out = []
+                for item in items:  # a RequestBatch arrives as one list item
+                    if isinstance(item, list):
+                        out.extend(item)
+                    else:
+                        out.append(item)
+                return out
+
+            drain()
+            requests = flatten()
+            if self.data.is_leader and len(requests) < self.BATCH_LINGER_BELOW:
+                # A short linger lets a few more requests join this batch, so the
+                # per-batch consensus RPCs amortize over more transactions.
+                time.sleep(self.BATCH_LINGER)
+                drain()
+                requests = flatten()
+
+            batch = []
+            for request in requests:
+                try:
+                    if not self.data.is_enabled:
+                        self.data.log("Node disabled; dropping queued client request")
+                        self.record_request_event("DROPPED_DISABLED", request)
+                        continue
+                    if self.data.is_failed:
+                        self.data.client_request_queue.put(request)
+                        time.sleep(0.05)
+                        continue
+
+                    txn_key = self.data.build_transaction_key(request)
+                    if txn_key and txn_key in self.data.processed_transactions:
+                        cached = self.data.processed_transactions[txn_key]
+                        self.data.pending_no_leader_requests.discard(txn_key)
+                        self.data.record_request_event(
+                            "SKIPPED_DUPLICATE_IN_QUEUE",
+                            request,
+                            extra={"verdict": cached.get("verdict")},
+                        )
+                        self.service_impl._respond_with_cached_result(request, cached)
+                        continue
+
+                    if self.data.is_leader:
+                        self._handle_request_as_leader(request, batch=batch, txn_key=txn_key)
+                    else:
+                        self._forward_request_to_leader(request)
+                except Exception as e:
+                    import traceback
+                    self.data.log(f"[ERROR] Exception in request processing loop: {e}")
+                    self.data.log(f"[ERROR] Traceback: {traceback.format_exc()}")
+            for _ in items:
+                self.data.client_request_queue.task_done()
+
+            if batch:
+                try:
+                    self._send_accept_batch(batch)
+                except Exception as e:
+                    self.data.log(f"[ERROR] Sending ACCEPT batch failed: {e}")
 
     def _process_causal_queues(self, worker_id: int):
         import sys
@@ -3934,75 +3925,144 @@ class StableLeaderPaxosNode:
             return ""
 
     def _inject_2pc_request_directly(self, request):
-        self.data.log(f"[DIRECT INJECT] Injecting {request.client_id} directly into leader processing")
+        """Feed a COMMIT/ABORT decision into consensus. It joins the request queue, so
+        it is sequenced in the next ACCEPT batch (or forwarded if we are no longer
+        leader) instead of costing a thread and its own single-message RPCs."""
+        self.data.log(f"[TRACE] Queuing 2PC decision entry {request.client_id}")
+        self.data.client_request_queue.put(request)
+        return self.data.is_leader and self.data.is_enabled and not self.data.is_failed
 
-        if not self.data.is_leader:
-            self.data.log(f"[DIRECT INJECT] Not leader, cannot inject {request.client_id}")
-            return False
+    # ===== Leader admission: ownership, locks, sequencing =====
 
-        if not self.data.is_enabled or self.data.is_failed:
-            self.data.log(f"[DIRECT INJECT] Node disabled/failed, cannot inject {request.client_id}")
-            return False
+    def _accounts_in_my_cluster(self, request):
+        """Accounts of this request that this cluster is responsible for."""
+        try:
+            sender_id = int(request.transaction.sender_id)
+            receiver_id = int(request.transaction.receiver_id)
+        except (ValueError, AttributeError):
+            return []
+        accounts = []
+        if ClusterConfig.get_cluster_for_account(sender_id) == self.data.cluster_id:
+            accounts.append(sender_id)
+        if ClusterConfig.get_cluster_for_account(receiver_id) == self.data.cluster_id and receiver_id != sender_id:
+            accounts.append(receiver_id)
+        return accounts
 
-        # Directly call _handle_request_as_leader in a separate thread
-        # to avoid blocking the caller
-        def inject_worker():
-            try:
-                self._handle_request_as_leader(request)
-                self.data.log(f"[DIRECT INJECT] Successfully processed {request.client_id}")
-            except Exception as e:
-                self.data.log(f"[DIRECT INJECT] Error processing {request.client_id}: {e}")
+    def _request_belongs_to_cluster(self, request):
+        """Client transactions go to the sender's (coordinator) cluster and 2PC entries
+        to the cluster owning the account they act on; anything else was misrouted."""
+        try:
+            sender_id = int(request.transaction.sender_id)
+            receiver_id = int(request.transaction.receiver_id)
+        except (ValueError, AttributeError):
+            return True  # NOOP and other internal entries
+        sender_cluster = ClusterConfig.get_cluster_for_account(sender_id)
+        receiver_cluster = ClusterConfig.get_cluster_for_account(receiver_id)
+        mine = self.data.cluster_id
+        client_id = request.client_id
+        if client_id.startswith("2PC_PREPARE_"):
+            return receiver_cluster == mine
+        if client_id.startswith("2PC_COMMIT_") or client_id.startswith("2PC_ABORT_"):
+            return mine in (sender_cluster, receiver_cluster)
+        return sender_cluster == mine
 
-        thread = threading.Thread(target=inject_worker, daemon=True)
-        thread.start()
-        return True
+    def _try_lock_for_request(self, request):
+        accounts = self._accounts_in_my_cluster(request)
+        if not accounts:
+            return True
+        return self.data.lock_manager.try_acquire_locks(accounts, self.data.txn_id_for_request(request))
 
-    def _handle_request_as_leader(self, request):
-        self.data.log(f"[DEBUG] _handle_request_as_leader called for {request.client_id}")
+    def _handle_request_as_leader(self, request, batch=None, txn_key=None):
         if not self.data.is_enabled:
-            self.data.log("[DEBUG] Early return: node disabled")
             self.data.log("Node disabled; cannot handle leader request")
             return
         if self.data.is_failed:
-            self.data.log("[DEBUG] Early return: node failed")
             self.data.log("Node in fail-stop mode; cannot handle leader request")
             return
-        txn_key = self.data.build_transaction_key(request)
-        self.data.log(f"[DEBUG] txn_key={txn_key}, in processed? {txn_key in self.data.processed_transactions if txn_key else 'N/A'}")
-        if txn_key and txn_key in self.data.processed_transactions:
-            self.data.log(f"[DEBUG] Early return: duplicate transaction {txn_key}")
-            cached = self.data.processed_transactions[txn_key]
+
+        if txn_key is None:
+            txn_key = self.data.build_transaction_key(request)
+        with self.data.seq_lock:
+            if txn_key and txn_key in self.data.processed_transactions:
+                cached = self.data.processed_transactions[txn_key]
+                self.data.record_request_event(
+                    "LEADER_DUPLICATE_DROPPED", request, extra={"verdict": cached.get("verdict")}
+                )
+                self.service_impl._respond_with_cached_result(request, cached)
+                return
+            if txn_key and txn_key in self.data.inflight_requests:
+                self.data.log(f"Duplicate of in-flight request {txn_key}; already sequenced")
+                return
+
+            if not self._request_belongs_to_cluster(request):
+                self.data.record_request_event("DROPPED_WRONG_CLUSTER", request)
+                self.data.log(
+                    f"Dropping request for accounts this cluster does not own "
+                    f"({self.data.format_request_context(request)})"
+                )
+                return
+
+            phase = self._determine_transaction_phase(request)
+
+            # The leader takes the locks before sending ACCEPT and simply skips a
+            # transaction whose accounts are locked; the client retries it later.
+            if phase in ("", "P") and not self._is_noop_request(request):
+                if not self._try_lock_for_request(request):
+                    holders = {
+                        acc: self.data.lock_manager.get_lock_holder(acc)
+                        for acc in self._accounts_in_my_cluster(request)
+                    }
+                    if request.client_id.startswith("2PC_PREPARE_"):
+                        # Participant side: the coordinator is waiting, answer ABORT
+                        self.data.log(f"[ABORT] Participant PREPARE {request.client_id}: receiver locked by {holders}")
+                        self.service_impl._signal_prepare_verdict(request.client_id, "aborted")
+                    else:
+                        self.data.record_request_event("SKIPPED_LOCKED", request, extra={"holders": holders})
+                        self.data.log(f"[SKIP] {self.data.format_request_context(request)}: accounts locked by {holders}")
+                        # Tell the client right away so it re-sends after a short backoff
+                        # instead of waiting for its full request timeout.
+                        self.service_impl._send_response_to_client(
+                            request, self.data.current_ballot, "retry", note="skipped"
+                        )
+                    return
+
+            self.data._reset_leader_timer()
+            if txn_key:
+                self.data.pending_no_leader_requests.discard(txn_key)
+                self.data.inflight_requests.add(txn_key)
+
+            seq_num = self.data.next_sequence_number
+            self.data.next_sequence_number += 1
+            self.data.accepted_proposals[seq_num] = (self.data.current_ballot, request, phase)
+            if txn_key:
+                self.data.seq_txn_key[seq_num] = txn_key
+
+        if self.data.timing or self.data.verbose:
             self.data.record_request_event(
-                "LEADER_DUPLICATE_DROPPED",
-                request,
-                extra={"verdict": cached.get("verdict")},
+                "LEADER_ASSIGNED_SEQUENCE", request, sequence_number=seq_num,
+                extra={"ballot_term": self.data.current_ballot.term_id},
             )
-            self.service_impl._respond_with_cached_result(request, cached)
+        self.data.log(f"[TRACE] Leader assigning seq={seq_num} to {request.client_id}")
+        if batch is not None:
+            self.data.pending_accepts[seq_num] = time.time()
+            batch.append((seq_num, request, phase))
+        else:
+            self._send_accept_to_backups(seq_num, request)
+
+    def _send_accept_batch(self, batch):
+        """Send one ACCEPT batch (list of (seq, request, phase)) to every backup."""
+        if not self.data.is_enabled or self.data.is_failed or not batch:
             return
-
-        self.data.log(f"[DEBUG] Passed all early returns, assigning sequence number")
-        self.data._reset_leader_timer()
-        if txn_key:
-            self.data.pending_no_leader_requests.discard(txn_key)
-
-        seq_num = self.data.next_sequence_number
-        self.data.next_sequence_number += 1
-
-        # Determine phase for 2PC transactions
-        phase = self._determine_transaction_phase(request)
-        self.data.accepted_proposals[seq_num] = (self.data.current_ballot, request, phase)
-
-        self.data.record_request_event(
-            "LEADER_ASSIGNED_SEQUENCE",
-            request,
-            sequence_number=seq_num,
-            extra={"ballot_term": self.data.current_ballot.term_id},
-        )
-        self.data.log(
-            f"Leader assigning seq={seq_num} to {request.client_id} ({self.data.format_request_context(request)})"
-        )
-
-        self._send_accept_to_backups(seq_num, request)
+        ballot = self.data.current_ballot
+        accepts = [
+            consensus_pb2.AcceptMessage(ballot_number=ballot, sequence_number=seq, message=req, phase=phase)
+            for seq, req, phase in batch
+        ]
+        message = consensus_pb2.AcceptBatchMessage(ballot_number=ballot, accepts=accepts)
+        for port, stub in self.peer_stubs.items():
+            if port != self.data.port:
+                self._rpc_async(stub.AcceptBatch, message, port, "ACCEPT_BATCH")
+        self.data.log(f"Sent ACCEPT batch of {len(batch)} (seq {batch[0][0]}..{batch[-1][0]})")
 
     def _send_accept_to_backups(self, seq_num, request):
         if not self.data.is_enabled:
@@ -4021,13 +4081,11 @@ class StableLeaderPaxosNode:
             message=request,
             phase=phase
         )
+        self.data.pending_accepts[seq_num] = time.time()
 
         for port, stub in self.peer_stubs.items():
             if port != self.data.port:
-                try:
-                    stub.Accept(accept_msg)
-                except Exception as e:
-                    self.data.log(f"Error sending ACCEPT to {port}: {e}")
+                self._rpc_async(stub.Accept, accept_msg, port, "ACCEPT")
 
         self.data.record_request_event(
             "ACCEPT_BROADCAST",
@@ -4093,6 +4151,9 @@ class StableLeaderPaxosNode:
         self.data.pending_no_leader_requests.clear()
         self._pending_client_responses.clear()
         self._synchronize_next_sequence()
+        self.data.inflight_requests.clear()
+        self.data.pending_accepts.clear()
+        self.data.settle_election_timeout()
         self.data.log("*** BECAME LEADER; cleared old promises/accepts ***")
         self._ensure_heartbeat_thread()
 
@@ -4110,6 +4171,8 @@ class StableLeaderPaxosNode:
         self.data.accepts_received.clear()
         self.data.pending_no_leader_requests.clear()
         self._pending_client_responses.clear()
+        self.data.inflight_requests.clear()
+        self.data.pending_accepts.clear()
         self.data.log(
             f"*** BECAME BACKUP under {new_leader_port}; cleared old promises/accepts ***"
         )
@@ -4390,23 +4453,11 @@ class StableLeaderPaxosNode:
         return deduped_log
 
     def _determine_catchup_start(self):
-        max_committed = max(self.data.committed_log.keys(), default=0)
-        upper_bound = max(max_committed, self.data.last_executed_sequence)
-
-        for seq in sorted(self.data.placeholder_sequences):
-            if seq <= upper_bound:
+        """First sequence missing from the committed log below the highest committed one."""
+        upper_bound = max(self.data.max_committed_seq, self.data.last_executed_sequence)
+        for seq in range(self.data.last_executed_sequence + 1, upper_bound + 1):
+            if seq not in self.data.committed_log:
                 return seq
-
-        for seq in range(1, upper_bound + 1):
-            entry = self.data.committed_log.get(seq)
-            message = (
-                entry.get("request") if isinstance(entry, dict) else entry
-            )
-            if message is None:
-                return seq
-            if self._is_noop_request(message):
-                return seq
-
         return None
 
     def _merge_catchup_entries(self, entries, source_port=None):
@@ -4431,13 +4482,12 @@ class StableLeaderPaxosNode:
                 if not self._is_noop_request(existing_msg):
                     continue
 
-            # Get phase from accepted_proposals if available during catch-up
-            phase = ''
-            if seq in self.data.accepted_proposals:
-                _, _, phase = self.data.accepted_proposals[seq]
+            # The phase is a pure function of the request (client_id prefix / cross-shard)
+            phase = self._determine_transaction_phase(message)
 
             # Store as dict with request and phase for 2PC support
             self.data.committed_log[seq] = {"request": message, "phase": phase}
+            self.data.note_committed(seq)
             updated = True
             self.data.placeholder_sequences.discard(seq)
 
@@ -4473,8 +4523,8 @@ class StableLeaderPaxosNode:
             if processed_entry and processed_entry.get("verdict") is not None:
                 continue
 
-            # Pass full request for deterministic txn_id (important for 2PC transactions)
-            verdict = self.data.execute_transaction_sync(request.transaction, "", request)
+            # Execute with the entry's real phase and the usual lock/WAL bookkeeping
+            verdict = self._execute_entry(request, self._determine_transaction_phase(request))
 
             if txn_key:
                 entry = processed_entry or {}
@@ -4606,6 +4656,35 @@ def main():
     parser.add_argument("--db-password", type=str, default="postgres", help="PostgreSQL password")
 
     args = parser.parse_args()
+
+    # Many threads share the GIL (gRPC handlers, workers, the execution thread). The
+    # default 5 ms switch interval makes a thread that just finished a DB call wait
+    # up to that long to get the GIL back; a shorter interval trades a little
+    # switching overhead for much lower execution latency under load.
+    sys.setswitchinterval(0.001)
+
+    # PAXOS_PROFILE=1: profile every thread (CPU clock) and dump the stats on SIGTERM
+    if os.environ.get("PAXOS_PROFILE") == "1":
+        try:
+            import yappi
+            import signal as _signal
+            yappi.set_clock_type("cpu")
+            yappi.start(builtins=False)
+
+            def _dump_profile(signum, frame):
+                yappi.stop()
+                out_dir = f"node_data_{args.port}"
+                os.makedirs(out_dir, exist_ok=True)
+                with open(os.path.join(out_dir, f"profile_{args.port}.txt"), "w") as f:
+                    yappi.get_func_stats().sort("tsub", "desc").print_all(
+                        out=f, columns={0: ("name", 90), 1: ("ncall", 10), 2: ("tsub", 10), 3: ("ttot", 10), 4: ("tavg", 10)}
+                    )
+                    yappi.get_thread_stats().sort("ttot", "desc").print_all(out=f)
+                os._exit(0)
+
+            _signal.signal(_signal.SIGTERM, _dump_profile)
+        except ImportError:
+            print("PAXOS_PROFILE set but yappi is not installed")
 
     # Determine cluster ID from port or use provided value
     if args.cluster:

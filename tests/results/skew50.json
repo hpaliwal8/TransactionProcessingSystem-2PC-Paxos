@@ -1,0 +1,31 @@
+{
+  "label": "skew50",
+  "txns": 3000,
+  "rw": 1.0,
+  "cross": 0.1,
+  "skew": 0.5,
+  "concurrency": 300,
+  "seed": 1,
+  "responses": 3000,
+  "requests": 3000,
+  "elapsed_s": 16.664,
+  "wall_s": 16.676,
+  "throughput_tps": 180.0,
+  "throughput_per_cluster_tps": 60.0,
+  "committed": 515,
+  "committed_tps": 30.9,
+  "latency_ms": {
+    "avg": 1511.8,
+    "p50": 765.8,
+    "p95": 5453.6,
+    "p99": 8604.2,
+    "max": 16098.1
+  },
+  "verdicts": {
+    "success": 515,
+    "failure": 2485
+  },
+  "money_total": 90000,
+  "money_ok": true,
+  "replica_mismatches": 0
+}

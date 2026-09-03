@@ -156,8 +156,8 @@ def reset_all_databases():
     for cluster_id in range(1, ClusterConfig.NUM_CLUSTERS + 1):
         cluster_ports = ClusterConfig.get_cluster_ports(cluster_id)
         for port in cluster_ports:
-            node_id = f"node_{port}"
-            db_name = ClusterConfig.get_database_name(cluster_id, node_id)
+            numeric_node_id = ClusterConfig.PORT_TO_NODE[port]
+            db_name = ClusterConfig.get_database_name(numeric_node_id)
             databases.append(db_name)
 
     # Connect and reset each database

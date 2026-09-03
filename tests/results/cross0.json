@@ -1,0 +1,31 @@
+{
+  "label": "cross0",
+  "txns": 16000,
+  "rw": 1.0,
+  "cross": 0.0,
+  "skew": 0.0,
+  "concurrency": 600,
+  "seed": 1,
+  "responses": 16000,
+  "requests": 16000,
+  "elapsed_s": 2.042,
+  "wall_s": 2.064,
+  "throughput_tps": 7835.4,
+  "throughput_per_cluster_tps": 2611.8,
+  "committed": 12497,
+  "committed_tps": 6119.9,
+  "latency_ms": {
+    "avg": 62.7,
+    "p50": 51.6,
+    "p95": 168.0,
+    "p99": 225.6,
+    "max": 665.9
+  },
+  "verdicts": {
+    "success": 12497,
+    "failure": 3503
+  },
+  "money_total": 90000,
+  "money_ok": true,
+  "replica_mismatches": 0
+}

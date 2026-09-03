@@ -11,18 +11,35 @@ except ImportError:
     from storage.state_store import StateStore
 
 
+class _NodeConnectionPool(pool.ThreadedConnectionPool):
+    """Connection pool whose connections run in autocommit with synchronous_commit off.
+
+    Every store operation is a single statement, so autocommit keeps each one atomic
+    without a separate COMMIT round trip. Durability comes from replication across
+    the cluster, so the per-commit WAL fsync is skipped.
+    """
+
+    def _connect(self, key=None):
+        conn = super()._connect(key)
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SET synchronous_commit TO off")
+        return conn
+
+
 class PostgreSQLStateStore(StateStore):
 
     def __init__(self, host: str = "localhost", port: int = 5432,
                  database: str = "paxos_db", user: str = "paxos_user",
                  password: str = "paxos_pass", node_id: int = 1,
-                 min_connections: int = 1, max_connections: int = 5):
+                 min_connections: int = 1, max_connections: int = 5,
+                 create_schema: bool = True):
         self.node_id = node_id
         self.lock = threading.Lock()
 
         # Create connection pool
         try:
-            self.connection_pool = psycopg2.pool.ThreadedConnectionPool(
+            self.connection_pool = _NodeConnectionPool(
                 min_connections,
                 max_connections,
                 host=host,
@@ -35,7 +52,8 @@ class PostgreSQLStateStore(StateStore):
             raise Exception(f"Failed to connect to PostgreSQL: {e}")
 
         # Initialize schema
-        self._initialize_schema()
+        if create_schema:
+            self._initialize_schema()
 
         # Prepare statements for performance (DISABLED - using parameterized queries instead)
         # self._prepare_statements()
@@ -87,18 +105,6 @@ class PostgreSQLStateStore(StateStore):
                     )
                 """)
 
-                # Index for status-based queries
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_log_status
-                    ON paxos_log(status, sequence_number)
-                """)
-
-                # Index for phase-based queries (2PC)
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_log_phase
-                    ON paxos_log(phase) WHERE phase != ''
-                """)
-
                 # Paxos state table (key-value store for node state)
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS paxos_state (
@@ -144,7 +150,66 @@ class PostgreSQLStateStore(StateStore):
                     )
                 """)
 
+                # Applies a run of transfers in order inside one call: one round trip
+                # for a whole batch instead of two statements per transfer.
+                cursor.execute("""
+                    CREATE OR REPLACE FUNCTION apply_transfers(
+                        senders INT[], receivers INT[], amounts INT[]
+                    ) RETURNS INT[] AS $$
+                    DECLARE
+                        results INT[] := '{}';
+                        n INT := COALESCE(array_length(senders, 1), 0);
+                        i INT;
+                        debited INT;
+                    BEGIN
+                        FOR i IN 1..n LOOP
+                            IF senders[i] = receivers[i] OR amounts[i] < 0 THEN
+                                results := results || 0;
+                                CONTINUE;
+                            END IF;
+                            UPDATE accounts
+                            SET balance = balance - amounts[i], version = version + 1
+                            WHERE account_id = senders[i] AND balance >= amounts[i]
+                              AND EXISTS (SELECT 1 FROM accounts WHERE account_id = receivers[i]);
+                            GET DIAGNOSTICS debited = ROW_COUNT;
+                            IF debited = 1 THEN
+                                UPDATE accounts
+                                SET balance = balance + amounts[i], version = version + 1
+                                WHERE account_id = receivers[i];
+                                results := results || 1;
+                            ELSE
+                                results := results || 0;
+                            END IF;
+                        END LOOP;
+                        RETURN results;
+                    END;
+                    $$ LANGUAGE plpgsql
+                """)
+
                 conn.commit()
+        finally:
+            self._put_connection(conn)
+
+    def transfer_batch(self, items: List[Tuple[int, int, int]]) -> List[Tuple[bool, str]]:
+        """Apply (sender, receiver, amount) transfers in order in one round trip.
+
+        Semantics are identical to calling transfer() for each item in sequence;
+        the whole batch is one transaction on the server.
+        """
+        if not items:
+            return []
+        conn = self._get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT apply_transfers(%s::int[], %s::int[], %s::int[])",
+                    ([int(s) for s, _, _ in items], [int(r) for _, r, _ in items], [int(a) for _, _, a in items]),
+                )
+                row = cursor.fetchone()
+                results = list(row[0]) if row and row[0] is not None else []
+            if len(results) != len(items):
+                raise RuntimeError(f"apply_transfers returned {len(results)} results for {len(items)} items")
+            return [(r == 1, "success" if r == 1 else "insufficient_funds_or_missing_account") for r in results]
         finally:
             self._put_connection(conn)
 
@@ -275,44 +340,45 @@ class PostgreSQLStateStore(StateStore):
             self._put_connection(conn)
 
     def transfer(self, sender_id: int, receiver_id: int, amount: int) -> Tuple[bool, str]:
+        """Move `amount` between two accounts in one atomic statement.
+
+        The receiver credit is conditional on the sender debit having happened, and
+        the debit requires the receiver to exist, so the statement either applies both
+        updates or neither.
+        """
+        if sender_id == receiver_id:
+            return False, "same_account"
         conn = self._get_connection()
         try:
             with conn.cursor() as cursor:
-                # Use parameterized query for atomic transfer
                 cursor.execute("""
                     WITH sender_update AS (
                         UPDATE accounts
                         SET balance = balance - %s, version = version + 1
                         WHERE account_id = %s AND balance >= %s
+                          AND EXISTS (SELECT 1 FROM accounts WHERE account_id = %s)
                         RETURNING account_id
                     ),
                     receiver_update AS (
                         UPDATE accounts
                         SET balance = balance + %s, version = version + 1
                         WHERE account_id = %s
+                          AND EXISTS (SELECT 1 FROM sender_update)
                         RETURNING account_id
                     )
                     SELECT
-                        (SELECT COUNT(*) FROM sender_update) as sender_updated,
-                        (SELECT COUNT(*) FROM receiver_update) as receiver_updated
-                """, (amount, sender_id, amount, amount, receiver_id))
-
-                result = cursor.fetchone()
-                sender_updated = result[0] if result else 0
-                receiver_updated = result[1] if result else 0
-
-                if sender_updated == 0:
-                    conn.rollback()
-                    return False, "Insufficient balance or sender not found"
-
-                if receiver_updated == 0:
-                    conn.rollback()
-                    return False, "Receiver not found"
-
-                conn.commit()
-                return True, "Success"
+                        (SELECT COUNT(*) FROM sender_update) AS sender_updated,
+                        (SELECT COUNT(*) FROM receiver_update) AS receiver_updated
+                """, (amount, sender_id, amount, receiver_id, amount, receiver_id))
+                row = cursor.fetchone()
+                sender_updated = row[0] if row else 0
+                receiver_updated = row[1] if row else 0
+                if sender_updated == 1 and receiver_updated == 1:
+                    return True, "success"
+                if sender_updated == 0 and receiver_updated == 0:
+                    return False, "insufficient_funds_or_missing_account"
+                return False, f"partial_update sender={sender_updated} receiver={receiver_updated}"
         except Exception as e:
-            conn.rollback()
             return False, f"Transfer failed: {str(e)}"
         finally:
             self._put_connection(conn)

@@ -1,0 +1,665 @@
+======================================================================
+SYSTEM FLUSH - Complete Reset
+======================================================================
+1. Killing all node processes...
+   ✓ All nodes killed
+   Terminating leftover PostgreSQL connections...
+   ✓ Leftover PostgreSQL connections terminated
+
+2. Clearing all databases...
+   ✓ Cleared database: paxos_c1_n1
+   ✓ Cleared database: paxos_c1_n2
+   ✓ Cleared database: paxos_c1_n3
+   ✓ Cleared database: paxos_c2_n1
+   ✓ Cleared database: paxos_c2_n2
+   ✓ Cleared database: paxos_c2_n3
+   ✓ Cleared database: paxos_c3_n1
+   ✓ Cleared database: paxos_c3_n2
+   ✓ Cleared database: paxos_c3_n3
+
+3. Clearing node data directories...
+   ✓ Deleted node_data_8001
+   ✓ Recreated node_data_8001
+   ✓ Deleted node_data_8002
+   ✓ Recreated node_data_8002
+   ✓ Deleted node_data_8003
+   ✓ Recreated node_data_8003
+   ✓ Deleted node_data_8004
+   ✓ Recreated node_data_8004
+   ✓ Deleted node_data_8005
+   ✓ Recreated node_data_8005
+   ✓ Deleted node_data_8006
+   ✓ Recreated node_data_8006
+   ✓ Deleted node_data_8007
+   ✓ Recreated node_data_8007
+   ✓ Deleted node_data_8008
+   ✓ Recreated node_data_8008
+   ✓ Deleted node_data_8009
+   ✓ Recreated node_data_8009
+
+4. Reinitializing accounts...
+   ✓ Accounts reinitialized
+
+5. Starting nodes: [8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009]...
+   ✓ Started node 8001 (log: /tmp/node_8001.log, PID: 27577)
+   ✓ Started node 8002 (log: /tmp/node_8002.log, PID: 27578)
+   ✓ Started node 8003 (log: /tmp/node_8003.log, PID: 27579)
+   ✓ Started node 8004 (log: /tmp/node_8004.log, PID: 27580)
+   ✓ Started node 8005 (log: /tmp/node_8005.log, PID: 27581)
+   ✓ Started node 8006 (log: /tmp/node_8006.log, PID: 27582)
+   ✓ Started node 8007 (log: /tmp/node_8007.log, PID: 27583)
+   ✓ Started node 8008 (log: /tmp/node_8008.log, PID: 27584)
+   ✓ Started node 8009 (log: /tmp/node_8009.log, PID: 27585)
+
+   Waiting for nodes to initialize...
+   ✓ Nodes should be ready
+
+======================================================================
+FLUSH COMPLETE!
+======================================================================
+======================================================================
+Executing Test Set 1
+======================================================================
+Live Nodes: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+Commands: 8
+
+Grouped into 1 batch(es) for F/R order preservation
+
+--- Batch 1 (8 command(s)) ---
+
+→ Submitting 7 transactions (non-blocking)...
+[1] Transaction(1000 -> 1500: 5) [SUBMITTED]
+[2] Transaction(4000 -> 4500: 3) [SUBMITTED]
+  → Sending to leader port 8004 (attempt 1)
+  → Sending to leader port 8001 (attempt 1)
+[3] Transaction(7000 -> 7500: 2) [SUBMITTED]
+  → Sending to leader port 8007 (attempt 1)
+[4] Transaction(1001 -> 4001: 7) [SUBMITTED]
+  → Sending to leader port 8001 (attempt 1)
+[5] Transaction(4002 -> 7002: 4) [SUBMITTED]
+  → Sending to leader port 8004 (attempt 1)
+[6] Transaction(1003 -> 7003: 50) [SUBMITTED]
+  → Sending to leader port 8001 (attempt 1)
+[7] Transaction(1004 -> 1005: 50) [SUBMITTED]
+  → Sending to leader port 8001 (attempt 1)
+✓ 7 transactions submitted, moving on...
+
+→ Executing 1 queries...
+[8] BalanceQuery(1002)
+  Balance(1002) = 10  [leader n1, 4.5 ms]
+✓ Batch 1 completed
+
+  ← Response received: batch1_cmd3_txn_7000_7500_2 → success
+  ✓ Transaction 7000 → 7500: 2 (SUCCESS)
+  ← Response received: batch1_cmd2_txn_4000_4500_3 → success
+  ✓ Transaction 4000 → 4500: 3 (SUCCESS)
+  ← Response received: batch1_cmd1_txn_1000_1500_5 → success
+  ← Response received: batch1_cmd6_txn_1003_7003_50 → failure
+  ← Response received: batch1_cmd7_txn_1004_1005_50 → failure
+  ✓ Transaction 1000 → 1500: 5 (SUCCESS)
+  ✗ Transaction 1004 → 1005: 50 (FAILED - Insufficient balance)
+  ✗ Transaction 1003 → 7003: 50 (FAILED - Insufficient balance)
+  ← Response received: batch1_cmd4_txn_1001_4001_7 → success
+  ✓ Transaction 1001 → 4001: 7 (SUCCESS)
+  ← Response received: batch1_cmd5_txn_4002_7002_4 → success
+  ✓ Transaction 4002 → 7002: 4 (SUCCESS)
+✓ Test Set 1 completed
+
+→ Waiting for 7 background transactions to complete...
+
+✓ Background transactions complete:
+  Success: 5
+  Failed: 2
+  Timeout: 0
+======================================================================
+SYSTEM FLUSH - Complete Reset
+======================================================================
+1. Killing all node processes...
+   ✓ All nodes killed
+   Terminating leftover PostgreSQL connections...
+   ✓ Leftover PostgreSQL connections terminated
+
+2. Clearing all databases...
+   ✓ Cleared database: paxos_c1_n1
+   ✓ Cleared database: paxos_c1_n2
+   ✓ Cleared database: paxos_c1_n3
+   ✓ Cleared database: paxos_c2_n1
+   ✓ Cleared database: paxos_c2_n2
+   ✓ Cleared database: paxos_c2_n3
+   ✓ Cleared database: paxos_c3_n1
+   ✓ Cleared database: paxos_c3_n2
+   ✓ Cleared database: paxos_c3_n3
+
+3. Clearing node data directories...
+   ✓ Deleted node_data_8001
+   ✓ Recreated node_data_8001
+   ✓ Deleted node_data_8002
+   ✓ Recreated node_data_8002
+   ✓ Deleted node_data_8003
+   ✓ Recreated node_data_8003
+   ✓ Deleted node_data_8004
+   ✓ Recreated node_data_8004
+   ✓ Deleted node_data_8005
+   ✓ Recreated node_data_8005
+   ✓ Deleted node_data_8006
+   ✓ Recreated node_data_8006
+   ✓ Deleted node_data_8007
+   ✓ Recreated node_data_8007
+   ✓ Deleted node_data_8008
+   ✓ Recreated node_data_8008
+   ✓ Deleted node_data_8009
+   ✓ Recreated node_data_8009
+
+4. Reinitializing accounts...
+   ✓ Accounts reinitialized
+
+5. Starting nodes: [8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009]...
+   ✓ Started node 8001 (log: /tmp/node_8001.log, PID: 27674)
+   ✓ Started node 8002 (log: /tmp/node_8002.log, PID: 27675)
+   ✓ Started node 8003 (log: /tmp/node_8003.log, PID: 27676)
+   ✓ Started node 8004 (log: /tmp/node_8004.log, PID: 27677)
+   ✓ Started node 8005 (log: /tmp/node_8005.log, PID: 27678)
+   ✓ Started node 8006 (log: /tmp/node_8006.log, PID: 27679)
+   ✓ Started node 8007 (log: /tmp/node_8007.log, PID: 27680)
+   ✓ Started node 8008 (log: /tmp/node_8008.log, PID: 27681)
+   ✓ Started node 8009 (log: /tmp/node_8009.log, PID: 27682)
+
+   Waiting for nodes to initialize...
+   ✓ Nodes should be ready
+
+======================================================================
+FLUSH COMPLETE!
+======================================================================
+======================================================================
+Executing Test Set 2
+======================================================================
+Live Nodes: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+Commands: 5
+
+Grouped into 1 batch(es) for F/R order preservation
+
+--- Batch 1 (5 command(s)) ---
+
+→ Submitting 5 transactions (non-blocking)...
+[1] Transaction(2000 -> 2001: 1) [SUBMITTED]
+[2] Transaction(2000 -> 5000: 2) [SUBMITTED]
+[3] Transaction(2001 -> 2000: 1) [SUBMITTED]
+[4] Transaction(2000 -> 2002: 3) [SUBMITTED]
+[5] Transaction(5000 -> 2000: 1) [SUBMITTED]
+✓ 5 transactions submitted, moving on...
+
+✓ Batch 1 completed
+
+  → Sending to leader port 8001 (attempt 1)
+  → Sending to leader port 8001 (attempt 1)
+  → Sending to leader port 8001 (attempt 1)
+  → Sending to leader port 8001 (attempt 1)
+  → Sending to leader port 8004 (attempt 1)
+  ← Response received: batch1_cmd1_txn_2000_2001_1 → success
+  ✓ Transaction 2000 → 2001: 1 (SUCCESS)
+  ← Response received: batch1_cmd5_txn_5000_2000_1 → success
+  ✓ Transaction 5000 → 2000: 1 (SUCCESS)
+  ← Response received: batch1_cmd2_txn_2000_5000_2 → success
+  ✓ Transaction 2000 → 5000: 2 (SUCCESS)
+  ← Response received: batch1_cmd4_txn_2000_2002_3 → success
+  ✓ Transaction 2000 → 2002: 3 (SUCCESS)
+  ← Response received: batch1_cmd3_txn_2001_2000_1 → success
+  ✓ Transaction 2001 → 2000: 1 (SUCCESS)
+✓ Test Set 2 completed
+
+→ Waiting for 5 background transactions to complete...
+
+✓ Background transactions complete:
+  Success: 5
+  Failed: 0
+  Timeout: 0
+======================================================================
+SYSTEM FLUSH - Complete Reset
+======================================================================
+1. Killing all node processes...
+   ✓ All nodes killed
+   Terminating leftover PostgreSQL connections...
+   ✓ Leftover PostgreSQL connections terminated
+
+2. Clearing all databases...
+   ✓ Cleared database: paxos_c1_n1
+   ✓ Cleared database: paxos_c1_n2
+   ✓ Cleared database: paxos_c1_n3
+   ✓ Cleared database: paxos_c2_n1
+   ✓ Cleared database: paxos_c2_n2
+   ✓ Cleared database: paxos_c2_n3
+   ✓ Cleared database: paxos_c3_n1
+   ✓ Cleared database: paxos_c3_n2
+   ✓ Cleared database: paxos_c3_n3
+
+3. Clearing node data directories...
+   ✓ Deleted node_data_8001
+   ✓ Recreated node_data_8001
+   ✓ Deleted node_data_8002
+   ✓ Recreated node_data_8002
+   ✓ Deleted node_data_8003
+   ✓ Recreated node_data_8003
+   ✓ Deleted node_data_8004
+   ✓ Recreated node_data_8004
+   ✓ Deleted node_data_8005
+   ✓ Recreated node_data_8005
+   ✓ Deleted node_data_8006
+   ✓ Recreated node_data_8006
+   ✓ Deleted node_data_8007
+   ✓ Recreated node_data_8007
+   ✓ Deleted node_data_8008
+   ✓ Recreated node_data_8008
+   ✓ Deleted node_data_8009
+   ✓ Recreated node_data_8009
+
+4. Reinitializing accounts...
+   ✓ Accounts reinitialized
+
+5. Starting nodes: [8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009]...
+   ✓ Started node 8001 (log: /tmp/node_8001.log, PID: 27764)
+   ✓ Started node 8002 (log: /tmp/node_8002.log, PID: 27765)
+   ✓ Started node 8003 (log: /tmp/node_8003.log, PID: 27766)
+   ✓ Started node 8004 (log: /tmp/node_8004.log, PID: 27767)
+   ✓ Started node 8005 (log: /tmp/node_8005.log, PID: 27768)
+   ✓ Started node 8006 (log: /tmp/node_8006.log, PID: 27769)
+   ✓ Started node 8007 (log: /tmp/node_8007.log, PID: 27770)
+   ✓ Started node 8008 (log: /tmp/node_8008.log, PID: 27771)
+   ✓ Started node 8009 (log: /tmp/node_8009.log, PID: 27772)
+
+   Waiting for nodes to initialize...
+   ✓ Nodes should be ready
+
+======================================================================
+FLUSH COMPLETE!
+======================================================================
+======================================================================
+Executing Test Set 3
+======================================================================
+Live Nodes: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+Commands: 8
+
+Grouped into 7 batch(es) for F/R order preservation
+
+--- Batch 1 (1 command(s)) ---
+
+→ Submitting 1 transactions (non-blocking)...
+[1] Transaction(1100 -> 1101: 1) [SUBMITTED]
+✓ 1 transactions submitted, moving on...
+
+✓ Batch 1 completed
+
+  → Sending to leader port 8001 (attempt 1)
+  ← Response received: batch1_cmd1_txn_1100_1101_1 → success
+  ✓ Transaction 1100 → 1101: 1 (SUCCESS)
+--- Batch 2 (1 command(s)) ---
+[2] Fail(n1)
+  ✓ Disabled node n1 (port 8001)
+✓ Batch 2 completed
+
+--- Batch 3 (2 command(s)) ---
+
+→ Submitting 2 transactions (non-blocking)...
+[3] Transaction(1102 -> 1103: 1) [SUBMITTED]
+[4] Transaction(1104 -> 4104: 2) [SUBMITTED]
+✓ 2 transactions submitted, moving on...
+
+✓ Batch 3 completed
+
+  → Sending to leader port 8002 (attempt 1)
+  → Sending to leader port 8002 (attempt 1)
+  ← Response received: batch3_cmd3_txn_1102_1103_1 → success
+  ℹ Cluster 1 leader is n2 (port 8002)
+  ✓ Transaction 1102 → 1103: 1 (SUCCESS)
+  ← Response received: batch3_cmd4_txn_1104_4104_2 → success
+  ✓ Transaction 1104 → 4104: 2 (SUCCESS)
+--- Batch 4 (1 command(s)) ---
+[5] Recover(n1)
+  ✓ Recovered node n1 (port 8001)
+✓ Batch 4 completed
+
+--- Batch 5 (1 command(s)) ---
+
+→ Submitting 1 transactions (non-blocking)...
+[6] Transaction(1105 -> 1106: 1) [SUBMITTED]
+✓ 1 transactions submitted, moving on...
+
+✓ Batch 5 completed
+
+  → Sending to leader port 8002 (attempt 1)
+  ← Response received: batch5_cmd6_txn_1105_1106_1 → success
+  ✓ Transaction 1105 → 1106: 1 (SUCCESS)
+--- Batch 6 (1 command(s)) ---
+[7] Fail(n2)
+  ✓ Disabled node n2 (port 8002)
+✓ Batch 6 completed
+
+--- Batch 7 (1 command(s)) ---
+
+→ Submitting 1 transactions (non-blocking)...
+[8] Transaction(1107 -> 1108: 1) [SUBMITTED]
+✓ 1 transactions submitted, moving on...
+
+✓ Batch 7 completed
+
+  → Sending to leader port 8001 (attempt 1)
+  ← Response received: batch7_cmd8_txn_1107_1108_1 → success
+  ℹ Cluster 1 leader is n3 (port 8003)
+  ✓ Transaction 1107 → 1108: 1 (SUCCESS)
+✓ Test Set 3 completed
+
+→ Waiting for 5 background transactions to complete...
+
+✓ Background transactions complete:
+  Success: 5
+  Failed: 0
+  Timeout: 0
+======================================================================
+SYSTEM FLUSH - Complete Reset
+======================================================================
+1. Killing all node processes...
+   ✓ All nodes killed
+   Terminating leftover PostgreSQL connections...
+   ✓ Leftover PostgreSQL connections terminated
+
+2. Clearing all databases...
+   ✓ Cleared database: paxos_c1_n1
+   ✓ Cleared database: paxos_c1_n2
+   ✓ Cleared database: paxos_c1_n3
+   ✓ Cleared database: paxos_c2_n1
+   ✓ Cleared database: paxos_c2_n2
+   ✓ Cleared database: paxos_c2_n3
+   ✓ Cleared database: paxos_c3_n1
+   ✓ Cleared database: paxos_c3_n2
+   ✓ Cleared database: paxos_c3_n3
+
+3. Clearing node data directories...
+   ✓ Deleted node_data_8001
+   ✓ Recreated node_data_8001
+   ✓ Deleted node_data_8002
+   ✓ Recreated node_data_8002
+   ✓ Deleted node_data_8003
+   ✓ Recreated node_data_8003
+   ✓ Deleted node_data_8004
+   ✓ Recreated node_data_8004
+   ✓ Deleted node_data_8005
+   ✓ Recreated node_data_8005
+   ✓ Deleted node_data_8006
+   ✓ Recreated node_data_8006
+   ✓ Deleted node_data_8007
+   ✓ Recreated node_data_8007
+   ✓ Deleted node_data_8008
+   ✓ Recreated node_data_8008
+   ✓ Deleted node_data_8009
+   ✓ Recreated node_data_8009
+
+4. Reinitializing accounts...
+   ✓ Accounts reinitialized
+
+5. Starting nodes: [8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009]...
+   ✓ Started node 8001 (log: /tmp/node_8001.log, PID: 27858)
+   ✓ Started node 8002 (log: /tmp/node_8002.log, PID: 27859)
+   ✓ Started node 8003 (log: /tmp/node_8003.log, PID: 27860)
+   ✓ Started node 8004 (log: /tmp/node_8004.log, PID: 27861)
+   ✓ Started node 8005 (log: /tmp/node_8005.log, PID: 27862)
+   ✓ Started node 8006 (log: /tmp/node_8006.log, PID: 27863)
+   ✓ Started node 8007 (log: /tmp/node_8007.log, PID: 27864)
+   ✓ Started node 8008 (log: /tmp/node_8008.log, PID: 27865)
+   ✓ Started node 8009 (log: /tmp/node_8009.log, PID: 27866)
+
+   Waiting for nodes to initialize...
+   ✓ Nodes should be ready
+
+======================================================================
+FLUSH COMPLETE!
+======================================================================
+======================================================================
+Executing Test Set 4
+======================================================================
+Live Nodes: [1, 4, 5, 6, 7, 8, 9]
+Commands: 2
+
+Grouped into 2 batch(es) for F/R order preservation
+
+--- Batch 1 (1 command(s)) ---
+
+→ Submitting 1 transactions (non-blocking)...
+[1] Transaction(1200 -> 1201: 1) [SUBMITTED]
+✓ 1 transactions submitted, moving on...
+
+✓ Batch 1 completed
+
+  → Sending to leader port 8001 (attempt 1)
+--- Batch 2 (1 command(s)) ---
+[2] Recover(n2)
+  ✓ Recovered node n2 (port 8002)
+✓ Batch 2 completed
+
+  ← Response received: batch1_cmd1_txn_1200_1201_1 → success
+  ℹ Cluster 1 leader is n1 (port 8001)
+  ✓ Transaction 1200 → 1201: 1 (SUCCESS)
+✓ Test Set 4 completed
+
+→ Waiting for 1 background transactions to complete...
+
+✓ Background transactions complete:
+  Success: 1
+  Failed: 0
+  Timeout: 0
+======================================================================
+SYSTEM FLUSH - Complete Reset
+======================================================================
+1. Killing all node processes...
+   ✓ All nodes killed
+   Terminating leftover PostgreSQL connections...
+   ✓ Leftover PostgreSQL connections terminated
+
+2. Clearing all databases...
+   ✓ Cleared database: paxos_c1_n1
+   ✓ Cleared database: paxos_c1_n2
+   ✓ Cleared database: paxos_c1_n3
+   ✓ Cleared database: paxos_c2_n1
+   ✓ Cleared database: paxos_c2_n2
+   ✓ Cleared database: paxos_c2_n3
+   ✓ Cleared database: paxos_c3_n1
+   ✓ Cleared database: paxos_c3_n2
+   ✓ Cleared database: paxos_c3_n3
+
+3. Clearing node data directories...
+   ✓ Deleted node_data_8001
+   ✓ Recreated node_data_8001
+   ✓ Deleted node_data_8002
+   ✓ Recreated node_data_8002
+   ✓ Deleted node_data_8003
+   ✓ Recreated node_data_8003
+   ✓ Deleted node_data_8004
+   ✓ Recreated node_data_8004
+   ✓ Deleted node_data_8005
+   ✓ Recreated node_data_8005
+   ✓ Deleted node_data_8006
+   ✓ Recreated node_data_8006
+   ✓ Deleted node_data_8007
+   ✓ Recreated node_data_8007
+   ✓ Deleted node_data_8008
+   ✓ Recreated node_data_8008
+   ✓ Deleted node_data_8009
+   ✓ Recreated node_data_8009
+
+4. Reinitializing accounts...
+   ✓ Accounts reinitialized
+
+5. Starting nodes: [8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009]...
+   ✓ Started node 8001 (log: /tmp/node_8001.log, PID: 27921)
+   ✓ Started node 8002 (log: /tmp/node_8002.log, PID: 27922)
+   ✓ Started node 8003 (log: /tmp/node_8003.log, PID: 27923)
+   ✓ Started node 8004 (log: /tmp/node_8004.log, PID: 27924)
+   ✓ Started node 8005 (log: /tmp/node_8005.log, PID: 27925)
+   ✓ Started node 8006 (log: /tmp/node_8006.log, PID: 27926)
+   ✓ Started node 8007 (log: /tmp/node_8007.log, PID: 27927)
+   ✓ Started node 8008 (log: /tmp/node_8008.log, PID: 27928)
+   ✓ Started node 8009 (log: /tmp/node_8009.log, PID: 27929)
+
+   Waiting for nodes to initialize...
+   ✓ Nodes should be ready
+
+======================================================================
+FLUSH COMPLETE!
+======================================================================
+======================================================================
+Executing Test Set 5
+======================================================================
+Live Nodes: [1, 2, 3, 7, 8, 9]
+Commands: 2
+
+Grouped into 1 batch(es) for F/R order preservation
+
+--- Batch 1 (2 command(s)) ---
+
+→ Submitting 2 transactions (non-blocking)...
+[1] Transaction(1300 -> 4300: 3) [SUBMITTED]
+[2] Transaction(1301 -> 1302: 2) [SUBMITTED]
+✓ 2 transactions submitted, moving on...
+
+✓ Batch 1 completed
+
+  → Sending to leader port 8001 (attempt 1)
+  → Sending to leader port 8001 (attempt 1)
+  ← Response received: batch1_cmd2_txn_1301_1302_2 → success
+  ✓ Transaction 1301 → 1302: 2 (SUCCESS)
+  ← Response received: batch1_cmd1_txn_1300_4300_3 → aborted
+  ✗ Transaction 1300 → 4300: 3 (ABORTED - 2PC coordination issue)
+✓ Test Set 5 completed
+
+→ Waiting for 2 background transactions to complete...
+
+✓ Background transactions complete:
+  Success: 1
+  Failed: 1
+  Timeout: 0
+======================================================================
+SYSTEM FLUSH - Complete Reset
+======================================================================
+1. Killing all node processes...
+   ✓ All nodes killed
+   Terminating leftover PostgreSQL connections...
+   ✓ Leftover PostgreSQL connections terminated
+
+2. Clearing all databases...
+   ✓ Cleared database: paxos_c1_n1
+   ✓ Cleared database: paxos_c1_n2
+   ✓ Cleared database: paxos_c1_n3
+   ✓ Cleared database: paxos_c2_n1
+   ✓ Cleared database: paxos_c2_n2
+   ✓ Cleared database: paxos_c2_n3
+   ✓ Cleared database: paxos_c3_n1
+   ✓ Cleared database: paxos_c3_n2
+   ✓ Cleared database: paxos_c3_n3
+
+3. Clearing node data directories...
+   ✓ Deleted node_data_8001
+   ✓ Recreated node_data_8001
+   ✓ Deleted node_data_8002
+   ✓ Recreated node_data_8002
+   ✓ Deleted node_data_8003
+   ✓ Recreated node_data_8003
+   ✓ Deleted node_data_8004
+   ✓ Recreated node_data_8004
+   ✓ Deleted node_data_8005
+   ✓ Recreated node_data_8005
+   ✓ Deleted node_data_8006
+   ✓ Recreated node_data_8006
+   ✓ Deleted node_data_8007
+   ✓ Recreated node_data_8007
+   ✓ Deleted node_data_8008
+   ✓ Recreated node_data_8008
+   ✓ Deleted node_data_8009
+   ✓ Recreated node_data_8009
+
+4. Reinitializing accounts...
+   ✓ Accounts reinitialized
+
+5. Starting nodes: [8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009]...
+   ✓ Started node 8001 (log: /tmp/node_8001.log, PID: 27989)
+   ✓ Started node 8002 (log: /tmp/node_8002.log, PID: 27990)
+   ✓ Started node 8003 (log: /tmp/node_8003.log, PID: 27991)
+   ✓ Started node 8004 (log: /tmp/node_8004.log, PID: 27992)
+   ✓ Started node 8005 (log: /tmp/node_8005.log, PID: 27993)
+   ✓ Started node 8006 (log: /tmp/node_8006.log, PID: 27994)
+   ✓ Started node 8007 (log: /tmp/node_8007.log, PID: 27995)
+   ✓ Started node 8008 (log: /tmp/node_8008.log, PID: 27996)
+   ✓ Started node 8009 (log: /tmp/node_8009.log, PID: 27997)
+
+   Waiting for nodes to initialize...
+   ✓ Nodes should be ready
+
+======================================================================
+FLUSH COMPLETE!
+======================================================================
+======================================================================
+Executing Test Set 6
+======================================================================
+Live Nodes: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+Commands: 8
+
+Grouped into 8 batch(es) for F/R order preservation
+
+--- Batch 1 (1 command(s)) ---
+[1] Fail(n2)
+  ✓ Disabled node n2 (port 8002)
+✓ Batch 1 completed
+
+--- Batch 2 (1 command(s)) ---
+[2] Recover(n2)
+  ✓ Recovered node n2 (port 8002)
+✓ Batch 2 completed
+
+--- Batch 3 (1 command(s)) ---
+[3] Fail(n3)
+  ✓ Disabled node n3 (port 8003)
+✓ Batch 3 completed
+
+--- Batch 4 (1 command(s)) ---
+[4] Recover(n3)
+  ✓ Recovered node n3 (port 8003)
+✓ Batch 4 completed
+
+--- Batch 5 (1 command(s)) ---
+[5] Fail(n1)
+  ✓ Disabled node n1 (port 8001)
+✓ Batch 5 completed
+
+--- Batch 6 (1 command(s)) ---
+
+→ Submitting 1 transactions (non-blocking)...
+[6] Transaction(1400 -> 1401: 1) [SUBMITTED]
+✓ 1 transactions submitted, moving on...
+
+✓ Batch 6 completed
+
+  → Sending to leader port 8002 (attempt 1)
+  ← Response received: batch6_cmd6_txn_1400_1401_1 → success
+  ℹ Cluster 1 leader is n2 (port 8002)
+  ✓ Transaction 1400 → 1401: 1 (SUCCESS)
+--- Batch 7 (1 command(s)) ---
+[7] Recover(n1)
+  ✓ Recovered node n1 (port 8001)
+✓ Batch 7 completed
+
+--- Batch 8 (1 command(s)) ---
+
+→ Submitting 1 transactions (non-blocking)...
+[8] Transaction(1402 -> 1403: 1) [SUBMITTED]
+✓ 1 transactions submitted, moving on...
+
+✓ Batch 8 completed
+
+  → Sending to leader port 8002 (attempt 1)
+  ← Response received: batch8_cmd8_txn_1402_1403_1 → success
+  ✓ Transaction 1402 → 1403: 1 (SUCCESS)
+✓ Test Set 6 completed
+
+→ Waiting for 2 background transactions to complete...
+
+✓ Background transactions complete:
+  Success: 2
+  Failed: 0
+  Timeout: 0

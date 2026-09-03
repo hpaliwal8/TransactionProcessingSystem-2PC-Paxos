@@ -7,6 +7,7 @@ Implements production-grade retry logic for transactions and balance queries
 import sys
 import os
 import time
+import random
 import grpc
 import signal
 import atexit
@@ -49,10 +50,20 @@ class ClientResponseService(consensus_pb2_grpc.PaxosServiceServicer):
         result = request.result
         client_id = result.client_id
         verdict = result.verdict  # "success" or "failure" (insufficient balance)
+        # The ballot's node id is the port of the leader that answered
+        leader_port = result.ballot_number.node_id if result.HasField("ballot_number") else 0
 
         # Notify test runner of response
-        self.test_runner._handle_response(client_id, verdict)
+        self.test_runner._handle_response(client_id, verdict, leader_port)
 
+        return consensus_pb2.Empty()
+
+    def ResponseBatch(self, request, context):
+        """Many replies in one RPC (the leader batches them per execution pass)."""
+        for message in request.responses:
+            result = message.result
+            leader_port = result.ballot_number.node_id if result.HasField("ballot_number") else 0
+            self.test_runner._handle_response(result.client_id, result.verdict, leader_port)
         return consensus_pb2.Empty()
 
 
@@ -69,11 +80,18 @@ class EnhancedTestRunner:
 
     # Configuration
     REQUEST_TIMEOUT = 5.0  # seconds to wait for response before retry
+    SEND_LINGER = 0.003    # seconds the sender waits to batch requests per node
     CLIENT_PORT = 9001     # Port for client's Response RPC server (matches server)
 
-    def __init__(self, csv_file):
+    def __init__(self, csv_file, concurrency=None):
         self.csv_file = csv_file
         self.parser = CSVTestParser(csv_file)
+        # Number of transactions the client keeps in flight (each blocks a thread until
+        # its reply); override with PAXOS_CLIENT_CONCURRENCY or the constructor argument.
+        self.concurrency = int(concurrency or os.environ.get("PAXOS_CLIENT_CONCURRENCY", "50"))
+        # quiet: no per-transaction output (benchmarks); outcomes are still counted
+        self.quiet = os.environ.get("PAXOS_CLIENT_QUIET", "0") == "1"
+        self.verdict_counts = {}  # final verdict -> count for the current set
         self.test_sets = []
         self.active_processes = []
         self._cleanup_done = False
@@ -93,6 +111,9 @@ class EnhancedTestRunner:
         # Track last set's transactions for resharding
         self.last_set_transactions = []
 
+        # Nodes that are live in the current set (drives which node is contacted first)
+        self.current_live_nodes = set()
+
         # Clean up custom mappings from previous runs
         self._cleanup_custom_mappings()
 
@@ -103,8 +124,21 @@ class EnhancedTestRunner:
             3: 8007   # Cluster 3 default leader
         }
 
+        # One gRPC channel per node, reused across requests (creating a channel per
+        # request cost a connection handshake each time)
+        self._channels = {}
+        self._channels_lock = threading.Lock()
+
         # Non-blocking transaction executor
-        self.transaction_executor = futures.ThreadPoolExecutor(max_workers=50)
+        self.transaction_executor = futures.ThreadPoolExecutor(max_workers=self.concurrency)
+
+        # Outgoing requests are batched per node by a sender thread
+        self._outgoing = []
+        self._outgoing_lock = threading.Lock()
+        self._outgoing_event = threading.Event()
+        self._sender_stop = False
+        self._sender_thread = threading.Thread(target=self._sender_loop, daemon=True, name="sender")
+        self._sender_thread.start()
         self.submitted_futures = []  # Track all submitted transaction futures
 
         # Start Response RPC server
@@ -157,6 +191,8 @@ class EnhancedTestRunner:
             return
         self._cleanup_done = True
 
+        self._sender_stop = True
+
         # Shutdown transaction executor
         if hasattr(self, 'transaction_executor'):
             print("Shutting down transaction executor...")
@@ -190,20 +226,50 @@ class EnhancedTestRunner:
             print("✓ Cleanup complete")
             print("=" * 70)
 
-    def _handle_response(self, client_id, verdict):
+    def _handle_response(self, client_id, verdict, leader_port=0):
         """Handle Response callback from leader."""
+        cluster_id = None
         with self.pending_lock:
             if client_id in self.pending_transactions:
                 txn = self.pending_transactions[client_id]
+                cluster_id = txn.cluster_id
                 with txn.lock:
                     if not txn.completed.is_set():
                         txn.verdict = verdict
                         txn.completed.set()
-                        print(f"  ← Response received: {client_id} → {verdict}")
-                        latency = time.time() - txn.start_time
-                        self.latencies.append(latency)
-                        self.responses += 1
-                        self.last_response_time = time.time()
+                        if verdict == "retry":
+                            # The leader skipped it because an account was locked;
+                            # not a final outcome, the sender loop re-sends it.
+                            txn.retry_count += 1
+                        else:
+                            if not self.quiet:
+                                print(f"  ← Response received: {client_id} → {verdict}")
+                            self.verdict_counts[verdict] = self.verdict_counts.get(verdict, 0) + 1
+                            latency = time.time() - txn.start_time
+                            self.latencies.append(latency)
+                            self.responses += 1
+                            self.last_response_time = time.time()
+        if cluster_id is not None and leader_port:
+            self._learn_leader(cluster_id, leader_port)
+
+    def _learn_leader(self, cluster_id, leader_port):
+        """Remember which node answered for a cluster so later requests go straight to it."""
+        if leader_port not in ClusterConfig.get_cluster_ports(cluster_id):
+            return
+        if self.known_leaders.get(cluster_id) != leader_port:
+            self.known_leaders[cluster_id] = leader_port
+            print(f"  ℹ Cluster {cluster_id} leader is n{leader_port - 8000} (port {leader_port})")
+
+    def _initial_target(self, cluster_id):
+        """First node to contact for a cluster: the known leader, unless it is not live."""
+        port = self.known_leaders.get(cluster_id, ClusterConfig.get_leader_port(cluster_id))
+        if self.current_live_nodes:
+            live_ports = {8000 + n for n in self.current_live_nodes}
+            if port not in live_ports:
+                for candidate in ClusterConfig.get_cluster_ports(cluster_id):
+                    if candidate in live_ports:
+                        return candidate
+        return port
 
     def _get_consistency_level_enum(self, consistency_str):
         """Convert consistency string to protobuf enum value."""
@@ -215,34 +281,67 @@ class EnhancedTestRunner:
         }
         return mapping.get(consistency_str.lower(), consensus_pb2.LINEARIZABLE)
 
+    def _stub(self, port):
+        """Cached stub for a node; channels reconnect on their own after a node restart."""
+        with self._channels_lock:
+            channel = self._channels.get(port)
+            if channel is None:
+                channel = grpc.insecure_channel(f"localhost:{port}")
+                self._channels[port] = channel
+        return consensus_pb2_grpc.PaxosServiceStub(channel)
+
+    def _drop_channel(self, port):
+        with self._channels_lock:
+            channel = self._channels.pop(port, None)
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                pass
+
+    def reset_channels(self):
+        """Forget every cached channel (call after the nodes were restarted)."""
+        for port in list(self._channels):
+            self._drop_channel(port)
+
     def _send_request_to_node(self, port, sender_id, receiver_id, amount, client_id, timestamp, consistency='linearizable'):
-        """Send a single Request RPC to a node (fire-and-forget)."""
-        try:
-            channel = grpc.insecure_channel(f"localhost:{port}")
-            stub = consensus_pb2_grpc.PaxosServiceStub(channel)
+        """Queue a Request for a node; a sender thread ships queued requests to each
+        node as one RequestBatch RPC (a few per millisecond under load)."""
+        request = consensus_pb2.RequestMessage(
+            client_id=client_id,
+            transaction=consensus_pb2.Transaction(
+                sender_id=str(sender_id), receiver_id=str(receiver_id), amount=amount
+            ),
+            timestamp=timestamp,
+            consistency_level=self._get_consistency_level_enum(consistency),
+        )
+        with self._outgoing_lock:
+            self._outgoing.append((port, request))
+        self._outgoing_event.set()
+        return True
 
-            transaction = consensus_pb2.Transaction(
-                sender_id=str(sender_id),
-                receiver_id=str(receiver_id),
-                amount=amount
-            )
-
-            consistency_level = self._get_consistency_level_enum(consistency)
-
-            request = consensus_pb2.RequestMessage(
-                client_id=client_id,
-                transaction=transaction,
-                timestamp=timestamp,
-                consistency_level=consistency_level
-            )
-
-            stub.Request(request)
-            channel.close()
-            return True
-
-        except Exception as e:
-            print(f"  ⚠ Failed to send to port {port}: {e}")
-            return False
+    def _sender_loop(self):
+        """Ship queued requests, grouped by node, as RequestBatch RPCs."""
+        from collections import defaultdict
+        while not self._sender_stop:
+            if not self._outgoing_event.wait(timeout=0.05):
+                continue
+            time.sleep(self.SEND_LINGER)  # let a few more requests accumulate
+            with self._outgoing_lock:
+                items = list(self._outgoing)
+                self._outgoing.clear()
+                self._outgoing_event.clear()
+            by_port = defaultdict(list)
+            for port, request in items:
+                by_port[port].append(request)
+            for port, requests in by_port.items():
+                try:
+                    self._stub(port).RequestBatch(
+                        consensus_pb2.RequestBatchMessage(requests=requests), timeout=3.0
+                    )
+                except Exception as e:
+                    print(f"  ⚠ Failed to send {len(requests)} request(s) to port {port}: {e}")
+                    self._drop_channel(port)
 
     def send_transaction_with_retry(self, sender_id, receiver_id, amount, client_id, consistency='linearizable', max_retry_time=25.0):
         """
@@ -274,9 +373,10 @@ class EnhancedTestRunner:
             start_time = time.time()
 
             # Initial attempt to leader
-            leader_port = self.known_leaders.get(cluster_id, ClusterConfig.get_leader_port(cluster_id))
+            leader_port = self._initial_target(cluster_id)
             consistency_label = f" [{consistency}]" if consistency != 'linearizable' else ""
-            print(f"  → Sending to leader port {leader_port}{consistency_label} (attempt 1)")
+            if not self.quiet:
+                print(f"  → Sending to leader port {leader_port}{consistency_label} (attempt 1)")
             self._send_request_to_node(leader_port, sender_id, receiver_id, amount,
                                       client_id, txn.timestamp, consistency)
 
@@ -286,12 +386,26 @@ class EnhancedTestRunner:
                 elapsed = time.time() - start_time
                 if elapsed >= max_retry_time:
                     print(f"  ⏱ Max retry time ({max_retry_time}s) exceeded - giving up")
+                    with self.pending_lock:
+                        self.verdict_counts["timeout"] = self.verdict_counts.get("timeout", 0) + 1
                     return "TIMEOUT"
 
                 # Wait for response
                 remaining_time = min(self.REQUEST_TIMEOUT, max_retry_time - elapsed)
                 if txn.completed.wait(timeout=remaining_time):
+                    if txn.verdict == "retry":
+                        # Skipped by the leader (an account was locked): back off briefly
+                        # and re-send the same request; same id and timestamp, so the
+                        # leader's deduplication still applies.
+                        txn.completed.clear()
+                        txn.verdict = None
+                        time.sleep(random.uniform(0.02, 0.08) * min(txn.retry_count, 5))
+                        self._send_request_to_node(self._initial_target(cluster_id), sender_id, receiver_id,
+                                                  amount, client_id, txn.timestamp, consistency)
+                        continue
                     # Response received!
+                    if self.quiet:
+                        return txn.verdict
                     if txn.verdict == "success":
                         print(f"  ✓ Transaction {sender_id} → {receiver_id}: {amount} (SUCCESS{consistency_label})")
                     elif txn.verdict == "aborted":
@@ -305,6 +419,8 @@ class EnhancedTestRunner:
                 # Check deadline again before retrying
                 if time.time() - start_time >= max_retry_time:
                     print(f"  ⏱ Max retry time ({max_retry_time}s) exceeded - giving up")
+                    with self.pending_lock:
+                        self.verdict_counts["timeout"] = self.verdict_counts.get("timeout", 0) + 1
                     return "TIMEOUT"
 
                 # Timeout - retry with multicast
@@ -357,6 +473,7 @@ class EnhancedTestRunner:
 
     def fail_node(self, node_id):
         """Send F(ni) command to fail a node."""
+        self.current_live_nodes.discard(node_id)
         return self.disable_node(node_id, silent=False)
 
     def recover_node(self, node_id):
@@ -368,6 +485,7 @@ class EnhancedTestRunner:
             stub = consensus_pb2_grpc.PaxosServiceStub(channel)
             stub.EnableNode(consensus_pb2.EnableNodeMessage())
             channel.close()
+            self.current_live_nodes.add(node_id)
             print(f"  ✓ Recovered node n{node_id} (port {port})")
             return True
 
@@ -376,24 +494,54 @@ class EnhancedTestRunner:
             return False
 
     def query_balance(self, account_id, consistency='linearizable'):
-        """Query and print account balance with latency tracking."""
-        # Track start time for performance metrics
+        """Read-only transaction: ask the cluster leader for the balance (no consensus).
+
+        The request goes to the known leader first; on no reply it is retried against
+        the other nodes of the cluster (which relay to the leader) until the timeout.
+        """
         start_time = time.time()
-
+        cluster_id = ClusterConfig.get_cluster_for_account(account_id)
+        level = self._get_consistency_level_enum(consistency)
         consistency_label = f" [{consistency}]" if consistency != 'linearizable' else ""
-        print(f"  Query Balance{consistency_label}: ", end='')
-        # Force reload shard mapping and query_db module
-        ClusterConfig._MAPPING_FILE_MTIME = 0  # Force mapping reload on next call
-        ClusterConfig.load_custom_mapping()
-        importlib.reload(query_db)
-        query_db.print_balance(account_id)
 
-        # Track latency for read-only operations
+        first = self._initial_target(cluster_id)
+        ports = [first] + [p for p in ClusterConfig.get_cluster_ports(cluster_id) if p != first]
+        query = consensus_pb2.BalanceQueryRequest(account_id=str(account_id), consistency_level=level)
+
+        result = None
+        deadline = time.time() + self.REQUEST_TIMEOUT
+        while result is None and time.time() < deadline:
+            for port in ports:
+                try:
+                    response = self._stub(port).QueryBalance(query, timeout=3.0)
+                except Exception:
+                    self._drop_channel(port)
+                    continue
+                if response.success:
+                    result = response
+                    break
+            if result is None:
+                time.sleep(0.2)
+
         latency = time.time() - start_time
         with self.pending_lock:
-            self.latencies.append(latency)
-            self.responses += 1
             self.total_requests += 1
+            if self.first_send_time is None:
+                self.first_send_time = start_time
+            if result is not None:
+                self.latencies.append(latency)
+                self.responses += 1
+                self.last_response_time = time.time()
+
+        if result is not None:
+            self._learn_leader(cluster_id, result.leader_port)
+            note = " (account locked, value may change)" if result.message == "LOCKED" else ""
+            print(f"  Balance({account_id}){consistency_label} = {result.balance}"
+                  f"  [leader n{result.leader_port - 8000}, {latency * 1000:.1f} ms]{note}")
+        else:
+            print(f"  Balance({account_id}){consistency_label}: no reply from cluster {cluster_id} "
+                  f"within {self.REQUEST_TIMEOUT}s")
+        return result.balance if result is not None else None
 
     def execute_command(self, command, client_id_prefix):
         """Execute a single command (transaction, F/R, or balance query)."""
@@ -492,7 +640,8 @@ class EnhancedTestRunner:
             print(f"\n→ Submitting {len(transactions)} transactions (non-blocking)...")
             for idx, command in transactions:
                 cmd_num = cmd_start_num + idx
-                print(f"[{cmd_num}] {command} [SUBMITTED]")
+                if not self.quiet:
+                    print(f"[{cmd_num}] {command} [SUBMITTED]")
                 client_id = f"batch{batch_num}_cmd{cmd_num}"
 
                 # Track modified accounts for PrintDB and transactions for resharding
@@ -582,6 +731,8 @@ class EnhancedTestRunner:
         self.last_response_time = None
         self.modified_accounts.clear()  # Reset for this test set
         self.last_set_transactions.clear()  # Reset for this test set
+        self.verdict_counts = {}
+        self.current_live_nodes = set(test_set.live_nodes)
 
         # Execute batches with concurrent execution
         for batch_num, batch in enumerate(batches, 1):
@@ -762,8 +913,19 @@ class EnhancedTestRunner:
         from datetime import datetime
 
         records = []
-        log_pattern = "node_data_*/request_log.json"
-        log_files = glob.glob(log_pattern)
+        # Nodes append one JSON object per line (request_log.jsonl); older runs wrote a JSON array
+        log_files = glob.glob("node_data_*/request_log.jsonl") + glob.glob("node_data_*/request_log.json")
+
+        def read_entries(path):
+            with open(path, 'r') as f:
+                if path.endswith(".jsonl"):
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            yield json.loads(line)
+                else:
+                    for entry in json.load(f):
+                        yield entry
 
         for log_file in sorted(log_files):
             # Extract node port from path (node_data_8001 -> 8001)
@@ -771,9 +933,7 @@ class EnhancedTestRunner:
             port = node_dir.split('_')[-1] if '_' in node_dir else '?'
 
             try:
-                with open(log_file, 'r') as f:
-                    entries = json.load(f)
-                    for entry in entries:
+                    for entry in read_entries(log_file):
                         event = entry.get("event")
                         if event not in {"NEW_VIEW_SENT", "NEW_VIEW_RECEIVED"}:
                             continue
@@ -992,6 +1152,7 @@ class EnhancedTestRunner:
         processes = full_flush(restart=True, ports=all_ports)
         if processes:
             self.active_processes.extend(processes)
+        self.reset_channels()
 
         # Wait for nodes to start
         time.sleep(2.0)
@@ -1108,6 +1269,7 @@ class EnhancedTestRunner:
             processes = full_flush(restart=True, ports=all_ports)
             if processes:
                 self.active_processes.extend(processes)
+            self.reset_channels()
 
             # Wait for nodes to start, then disable nodes not in live_nodes
             time.sleep(2.0)

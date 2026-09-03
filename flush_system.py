@@ -22,23 +22,24 @@ def kill_all_nodes():
     time.sleep(2)
     print("   ✓ All nodes killed")
 
-    # Kill orphan PostgreSQL backend processes connected to paxos databases
-    print("   Killing orphan PostgreSQL connections...")
+    # Terminate leftover client sessions on the paxos databases from inside
+    # PostgreSQL. Killing backend processes with pkill would make the server
+    # go through crash recovery and drop every connection.
+    print("   Terminating leftover PostgreSQL connections...")
     try:
-        # Get list of all paxos database names
-        db_names = [f"paxos_c{c}_n{n}" for c in range(1, 4) for n in range(1, 4)]
-
-        # Kill postgres backends for each paxos database
-        for db_name in db_names:
-            subprocess.run(
-                ["pkill", "-f", f"postgres.*{db_name}"],
-                stderr=subprocess.DEVNULL
-            )
-
-        time.sleep(1)
-        print("   ✓ Orphan PostgreSQL connections terminated")
+        conn = psycopg2.connect(database='postgres', **DB_CONFIG)
+        conn.autocommit = True
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT pg_terminate_backend(pid)
+            FROM pg_stat_activity
+            WHERE datname LIKE 'paxos_c%' AND pid <> pg_backend_pid()
+        """)
+        cursor.close()
+        conn.close()
+        print("   ✓ Leftover PostgreSQL connections terminated")
     except Exception as e:
-        print(f"   ⚠ Error killing PostgreSQL connections: {e}")
+        print(f"   ⚠ Error terminating PostgreSQL connections: {e}")
 
 
 def clear_databases():

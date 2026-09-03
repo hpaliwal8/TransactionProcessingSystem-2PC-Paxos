@@ -74,6 +74,31 @@ class LockManager:
 
             return True
 
+    def force_acquire_locks(self, account_ids: List[int], transaction_id: str) -> bool:
+        """Acquire locks, evicting any other holder.
+
+        Used by replicas applying the committed order: the leader already serialized
+        these accounts at ACCEPT time, so a conflicting local lock can only be stale.
+        """
+        if not account_ids:
+            return True
+        with self.lock:
+            now = time.time()
+            for account_id in sorted(account_ids):
+                existing = self.locks.get(account_id)
+                if existing is not None and existing[0] != transaction_id:
+                    holder = existing[0]
+                    self.transaction_locks[holder].discard(account_id)
+                    if not self.transaction_locks[holder]:
+                        del self.transaction_locks[holder]
+                    self.lock_stats['stale_locks_broken'] += 1
+                self.locks[account_id] = (transaction_id, now)
+                self.transaction_locks[transaction_id].add(account_id)
+            self.lock_stats['total_locks_acquired'] += len(account_ids)
+            if self.lock_file:
+                self._persist_locks()
+            return True
+
     def release_locks(self, account_ids: List[int], transaction_id: str):
         with self.lock:
             for account_id in account_ids:

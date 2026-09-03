@@ -6,6 +6,7 @@ Defines the mapping of data items to clusters and nodes.
 from typing import Dict, List, Tuple, Optional
 import json
 import os
+import time
 
 
 class ClusterConfig:
@@ -84,9 +85,18 @@ class ClusterConfig:
     _CUSTOM_MAPPING: Dict[int, int] = {}
     _MAPPING_FILE_MTIME: float = 0.0  # Last modification time of mapping file
 
+    _LAST_MAPPING_CHECK: float = 0.0
+    _CLUSTER_CACHE: Dict[int, int] = {}  # account -> cluster, cleared when the mapping reloads
+    MAPPING_CHECK_INTERVAL = 1.0  # seconds between stat() checks of the mapping file
+
     @classmethod
     def _check_and_reload_mapping(cls) -> None:
-        """Check if mapping file changed and reload if needed."""
+        """Reload the mapping file if it changed; the stat() is rate-limited because
+        this runs on every routing lookup, several times per transaction."""
+        now = time.monotonic()
+        if now - cls._LAST_MAPPING_CHECK < cls.MAPPING_CHECK_INTERVAL:
+            return
+        cls._LAST_MAPPING_CHECK = now
         try:
             if os.path.exists(cls.CUSTOM_MAPPING_FILE):
                 mtime = os.path.getmtime(cls.CUSTOM_MAPPING_FILE)
@@ -106,11 +116,13 @@ class ClusterConfig:
                     mappings = data.get("mappings", {}) if isinstance(data, dict) else {}
                     # Normalize keys to int
                     cls._CUSTOM_MAPPING = {int(k): int(v) for k, v in mappings.items()}
+                    cls._CLUSTER_CACHE.clear()
                     return
         except Exception:
             # On any failure, fall back to defaults
             pass
         cls._CUSTOM_MAPPING = {}
+        cls._CLUSTER_CACHE.clear()
 
     @classmethod
     def get_default_cluster_for_account(cls, account_id: int) -> int:
@@ -133,13 +145,16 @@ class ClusterConfig:
         # Auto-reload mapping if file changed
         cls._check_and_reload_mapping()
 
-        # Check custom overrides first (resharding)
-        if cls._CUSTOM_MAPPING:
-            mapped = cls._CUSTOM_MAPPING.get(account_id)
-            if mapped:
-                return mapped
+        cluster = cls._CLUSTER_CACHE.get(account_id)
+        if cluster is not None:
+            return cluster
 
-        return cls.get_default_cluster_for_account(account_id)
+        # Check custom overrides first (resharding)
+        cluster = cls._CUSTOM_MAPPING.get(account_id) if cls._CUSTOM_MAPPING else None
+        if not cluster:
+            cluster = cls.get_default_cluster_for_account(account_id)
+        cls._CLUSTER_CACHE[account_id] = cluster
+        return cluster
 
     @classmethod
     def get_cluster_for_node(cls, node_id: int) -> int:

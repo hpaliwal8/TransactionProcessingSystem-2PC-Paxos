@@ -1,0 +1,32 @@
+{
+  "label": "conc900",
+  "txns": 16000,
+  "rw": 1.0,
+  "cross": 0.1,
+  "skew": 0.0,
+  "concurrency": 900,
+  "seed": 1,
+  "responses": 16000,
+  "requests": 16000,
+  "elapsed_s": 5.394,
+  "wall_s": 5.415,
+  "throughput_tps": 2966.3,
+  "throughput_per_cluster_tps": 988.8,
+  "committed": 12403,
+  "committed_tps": 2299.4,
+  "latency_ms": {
+    "avg": 250.9,
+    "p50": 199.2,
+    "p95": 604.9,
+    "p99": 891.5,
+    "max": 2122.8
+  },
+  "verdicts": {
+    "success": 12403,
+    "failure": 3482,
+    "aborted": 115
+  },
+  "money_total": 90000,
+  "money_ok": true,
+  "replica_mismatches": 0
+}

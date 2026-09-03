@@ -19,7 +19,7 @@ CLIENT_REQUEST_TIMEOUT = 5000  # 5 seconds
 TWO_PC_TIMEOUT = 10000  # 10 seconds for 2PC operations
 
 # Checkpoint Configuration
-DEFAULT_CHECKPOINT_PERIOD = 10  # Generate checkpoint every N commits
+DEFAULT_CHECKPOINT_PERIOD = 100  # Generate checkpoint every N commits (each one is 2 file writes + 2 RPCs)
 ENABLE_LOG_TRIMMING = False  # Keep logs for debugging by default
 
 # 2PC Configuration

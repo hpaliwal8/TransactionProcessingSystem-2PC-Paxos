@@ -1,0 +1,15 @@
+{
+  "offered_rate_tps": 120.0,
+  "client_retry_timeout_s": 5.0,
+  "election_ms": 667.6,
+  "new_leader": "8003",
+  "money_total": 90000,
+  "money_ok": true,
+  "submitted": 1089,
+  "succeeded": 1089,
+  "leader_disabled_at_s": 4.01,
+  "service_gap_s": 5.032,
+  "first_commit_after_failure_s": 5.03,
+  "commits_after_failure": 733,
+  "steady_state_gap_p99_s": 0.016
+}

@@ -1,0 +1,82 @@
+======================================================================
+SYSTEM FLUSH - Complete Reset
+======================================================================
+1. Killing all node processes...
+   ✓ All nodes killed
+   Terminating leftover PostgreSQL connections...
+   ✓ Leftover PostgreSQL connections terminated
+
+2. Clearing all databases...
+   ✓ Cleared database: paxos_c1_n1
+   ✓ Cleared database: paxos_c1_n2
+   ✓ Cleared database: paxos_c1_n3
+   ✓ Cleared database: paxos_c2_n1
+   ✓ Cleared database: paxos_c2_n2
+   ✓ Cleared database: paxos_c2_n3
+   ✓ Cleared database: paxos_c3_n1
+   ✓ Cleared database: paxos_c3_n2
+   ✓ Cleared database: paxos_c3_n3
+
+3. Clearing node data directories...
+   ✓ Deleted node_data_8001
+   ✓ Recreated node_data_8001
+   ✓ Deleted node_data_8002
+   ✓ Recreated node_data_8002
+   ✓ Deleted node_data_8003
+   ✓ Recreated node_data_8003
+   ✓ Deleted node_data_8004
+   ✓ Recreated node_data_8004
+   ✓ Deleted node_data_8005
+   ✓ Recreated node_data_8005
+   ✓ Deleted node_data_8006
+   ✓ Recreated node_data_8006
+   ✓ Deleted node_data_8007
+   ✓ Recreated node_data_8007
+   ✓ Deleted node_data_8008
+   ✓ Recreated node_data_8008
+   ✓ Deleted node_data_8009
+   ✓ Recreated node_data_8009
+
+4. Reinitializing accounts...
+   ✓ Accounts reinitialized
+
+5. Starting nodes: [8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009]...
+   ✓ Started node 8001 (log: /tmp/node_8001.log, PID: 23245)
+   ✓ Started node 8002 (log: /tmp/node_8002.log, PID: 23246)
+   ✓ Started node 8003 (log: /tmp/node_8003.log, PID: 23247)
+   ✓ Started node 8004 (log: /tmp/node_8004.log, PID: 23248)
+   ✓ Started node 8005 (log: /tmp/node_8005.log, PID: 23249)
+   ✓ Started node 8006 (log: /tmp/node_8006.log, PID: 23250)
+   ✓ Started node 8007 (log: /tmp/node_8007.log, PID: 23251)
+   ✓ Started node 8008 (log: /tmp/node_8008.log, PID: 23252)
+   ✓ Started node 8009 (log: /tmp/node_8009.log, PID: 23253)
+
+   Waiting for nodes to initialize...
+   ✓ Nodes should be ready
+
+======================================================================
+FLUSH COMPLETE!
+======================================================================
+======================================================================
+Executing Test Set 1
+======================================================================
+Live Nodes: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+Commands: 12000
+
+Grouped into 1 batch(es) for F/R order preservation
+
+--- Batch 1 (12000 command(s)) ---
+
+→ Submitting 12000 transactions (non-blocking)...
+✓ 12000 transactions submitted, moving on...
+
+✓ Batch 1 completed
+
+✓ Test Set 1 completed
+
+→ Waiting for 12000 background transactions to complete...
+
+✓ Background transactions complete:
+  Success: 9654
+  Failed: 2346
+  Timeout: 0
