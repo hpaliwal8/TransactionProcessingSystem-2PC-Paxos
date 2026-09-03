@@ -1,0 +1,1102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sharded Paxos Ledger</title>
+<meta name="description" content="Three interactive figures from a sharded Multi-Paxos ledger with two-phase commit: batched consensus inside a shard, a transfer across two shards, and leader failover.">
+<style>
+/* One font, white ground, ink and four signal colours. Nothing else. Same vocabulary as the
+ * load-balancer figures, so the two pages read as one hand.
+ *
+ * Light only and deliberately so: it paints its own background and declares color-scheme, so it
+ * keeps its appearance inside a dark host rather than borrowing one. */
+
+:root {
+  --bg: #ffffff;
+  --ink: #111111;
+  --ink-soft: #555555;
+  --ink-faint: #888888;
+  --rule: #dddddd;
+
+  /* Colour is only ever used to mean something: in flight, committed, failed, provisional. */
+  --accent-blue: #1f5f9e;
+  --accent-red: #b03028;
+  --accent-green: #2f7048;
+  --accent-amber: #9a6b1f;
+
+  --w-thin: 0.7;
+  --w-semi: 1.1;
+
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+.wrap {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 3rem 1.25rem 5rem;
+}
+
+h1 {
+  font-size: 1.5rem;
+  font-weight: 600;
+  margin: 0 0 0.5rem;
+}
+
+.subtitle {
+  color: var(--ink-soft);
+  margin: 0 0 2.5rem;
+  max-width: 60ch;
+}
+
+section.figure { margin: 0 0 3.5rem; }
+
+.figure > h2 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin: 0 0 0.35rem;
+}
+
+.figure > .lede {
+  color: var(--ink-soft);
+  margin: 0 0 1rem;
+  max-width: 60ch;
+}
+
+.stage svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.85rem;
+  margin-top: 0.5rem;
+  font-size: 0.82rem;
+}
+
+.controls .group { display: flex; align-items: center; gap: 0.4rem; }
+.controls .label { color: var(--ink-faint); }
+
+button.ctl {
+  font: inherit;
+  font-size: 0.82rem;
+  color: var(--ink);
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  padding: 0.15rem 0.5rem;
+  cursor: pointer;
+}
+
+button.ctl:hover { border-color: var(--ink-faint); }
+button.ctl:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 1px; }
+button.ctl[aria-pressed="true"] { border-color: var(--accent-red); color: var(--accent-red); }
+button.ctl[disabled] { opacity: 0.4; cursor: default; }
+
+input[type="range"] { width: 130px; accent-color: var(--ink-soft); cursor: pointer; }
+
+.readout {
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.readout b { color: var(--ink); font-weight: 600; }
+
+.caption {
+  margin: 0.7rem 0 0;
+  font-size: 0.88rem;
+  color: var(--ink-soft);
+  max-width: 60ch;
+}
+
+footer.colophon {
+  margin-top: 1rem;
+  font-size: 0.82rem;
+  color: var(--ink-faint);
+  max-width: 60ch;
+}
+
+/* SVG primitives. One family throughout. */
+.s-node { fill: none; stroke: var(--ink); stroke-width: var(--w-semi); }
+.s-node-soft { fill: none; stroke: var(--rule); stroke-width: var(--w-thin); }
+.s-wire { fill: none; stroke: var(--rule); stroke-width: var(--w-thin); }
+.s-wire-live { fill: none; stroke: var(--ink-faint); stroke-width: var(--w-semi); }
+.s-label { fill: var(--ink); font-family: var(--font); font-size: 12.5px; }
+.s-label-sm { fill: var(--ink-soft); font-family: var(--font); font-size: 11px; }
+.s-mono { fill: var(--ink-soft); font-family: var(--font); font-size: 11px; font-variant-numeric: tabular-nums; }
+.s-dead { stroke: var(--accent-red); }
+.s-muted { opacity: 0.32; }
+
+/* Additions this page needs: a padlock, a timer bar. */
+.s-lock { fill: none; stroke: var(--accent-amber); stroke-width: var(--w-semi); }
+.s-lock-red { stroke: var(--accent-red); }
+.s-bar { fill: var(--rule); }
+.s-bar-live { fill: var(--ink-faint); }
+
+.pkt { pointer-events: none; }
+
+@media (max-width: 640px) {
+  .wrap { padding: 2rem 1rem 3rem; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="masthead">
+  <h1>Sharded Paxos Ledger</h1>
+  <p class="subtitle">
+    A replicated bank ledger in Python: Multi-Paxos inside each shard, two-phase commit across them.
+    The figures run the same protocol steps the nodes do.
+  </p>
+</header>
+
+<main id="figures"></main>
+
+<footer class="colophon">
+  Three shards of three replicas each; accounts 1–3000, 3001–6000 and 6001–9000. Reads are
+  answered by a shard's leader without a consensus round.
+</footer>
+
+</div>
+
+<script>
+/* Shared foundation for every figure: SVG construction, one animation clock, packet motion along
+ * real paths. Ported from the load-balancer page so both documents share one hand. No dependencies. */
+(function (global) {
+  "use strict";
+
+  const SVGNS = "http://www.w3.org/2000/svg";
+
+  /* ---------------------------------------------------------------- construction */
+
+  function el(name, attrs, children) {
+    const node = document.createElementNS(SVGNS, name);
+    if (attrs) {
+      for (const k in attrs) {
+        const v = attrs[k];
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "text") node.textContent = String(v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (children) for (const c of children) if (c) node.appendChild(c);
+    return node;
+  }
+
+  function html(name, attrs, children) {
+    const node = document.createElement(name);
+    if (attrs) {
+      for (const k in attrs) {
+        const v = attrs[k];
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "text") node.textContent = String(v);
+        else if (k === "class") node.className = String(v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (children) for (const c of children) if (c) node.appendChild(c);
+    return node;
+  }
+
+  function defs() {
+    const mk = (id, color) =>
+      el("marker", {
+        id: id, viewBox: "0 0 10 8", refX: 9.2, refY: 4,
+        markerWidth: 7, markerHeight: 6, orient: "auto-start-reverse",
+      }, [el("path", { d: "M0,0 L10,4 L0,8 L2.6,4 Z", fill: color })]);
+    return el("defs", null, [mk("ah-faint", "var(--ink-faint)")]);
+  }
+
+  // A figure's root <svg>. Width is fluid; the viewBox fixes the coordinate system so every
+  // diagram can be authored in absolute units and still be responsive.
+  function stage(w, h, label) {
+    return el("svg", {
+      viewBox: `0 0 ${w} ${h}`,
+      role: "img",
+      "aria-label": label || "",
+      preserveAspectRatio: "xMidYMid meet",
+    }, [defs()]);
+  }
+
+  function text(x, y, str, cls, extra) {
+    return el("text", Object.assign({ x: x, y: y, class: cls || "s-label", text: str }, extra || {}));
+  }
+
+  // A TikZ-ish node: thin rounded rect with a centred label. Returns {g, rect, cx, cy, w, h}.
+  function box(x, y, w, h, label, opts) {
+    const o = opts || {};
+    const g = el("g", { class: o.class || "" });
+    const rect = el("rect", {
+      x: x, y: y, width: w, height: h, rx: o.rx === undefined ? 3 : o.rx,
+      class: o.boxClass || "s-node", fill: o.fill || "none",
+    });
+    g.appendChild(rect);
+    let lbl = null;
+    if (label) {
+      lbl = text(x + w / 2, y + h / 2 + 4.5, label, o.labelClass || "s-label", { "text-anchor": "middle" });
+      g.appendChild(lbl);
+    }
+    return { g: g, rect: rect, label: lbl, x: x, y: y, w: w, h: h, cx: x + w / 2, cy: y + h / 2 };
+  }
+
+  /* ------------------------------------------------------------------- the clock */
+
+  const reduced = global.matchMedia
+    ? global.matchMedia("(prefers-reduced-motion: reduce)").matches
+    : false;
+
+  // One requestAnimationFrame loop drives every figure. Figures register a step(dt) and are only
+  // stepped while their container is on screen.
+  const Ticker = (function () {
+    const subs = new Set();
+    let last = 0, running = false;
+
+    function frame(now) {
+      if (!running) return;
+      const dt = last ? Math.min((now - last) / 1000, 0.1) : 0;
+      last = now;
+      for (const s of subs) {
+        if (!s.visible) continue;
+        try { s.step(dt); } catch (err) { /* one bad figure must not stop the page */ }
+      }
+      global.requestAnimationFrame(frame);
+    }
+
+    function start() {
+      if (running) return;
+      running = true; last = 0;
+      global.requestAnimationFrame(frame);
+    }
+
+    return {
+      add(step, node) {
+        const sub = { step: step, visible: true };
+        subs.add(sub);
+        if (node && global.IntersectionObserver) {
+          sub.visible = false;
+          const io = new IntersectionObserver((entries) => {
+            for (const e of entries) sub.visible = e.isIntersecting;
+          }, { rootMargin: "80px" });
+          io.observe(node);
+        }
+        start();
+        return () => subs.delete(sub);
+      },
+      get reduced() { return reduced; },
+    };
+  })();
+
+  /* ------------------------------------------------------------------- packets */
+
+  // Packets travel along the very path element that draws the wire, so a dot can never drift off
+  // its line: the geometry has exactly one source of truth.
+  function Flight(pathEl, opts) {
+    const o = opts || {};
+    this.path = pathEl;
+    this.len = pathEl.getTotalLength();
+    this.speed = o.speed || 160;
+    this.dist = o.from || 0;
+    this.done = false;
+    this.node = o.node;
+    this.onArrive = o.onArrive || null;
+  }
+  Flight.prototype.step = function (dt) {
+    if (this.done) return;
+    this.dist += this.speed * dt;
+    if (this.dist >= this.len) { this.dist = this.len; this.done = true; }
+    const p = this.path.getPointAtLength(this.dist);
+    if (this.node) {
+      this.node.setAttribute("cx", p.x.toFixed(2));
+      this.node.setAttribute("cy", p.y.toFixed(2));
+    }
+    if (this.done && this.onArrive) this.onArrive();
+    return p;
+  };
+
+  // A pool keeps packet circles alive rather than churning DOM nodes at 60fps.
+  function PacketPool(layer, opts) {
+    this.layer = layer;
+    this.free = [];
+    this.live = [];
+    this.r = (opts && opts.r) || 3;
+  }
+  PacketPool.prototype.spawn = function (pathEl, opts) {
+    const o = opts || {};
+    let node = this.free.pop();
+    if (!node) {
+      node = el("circle", { r: this.r, class: "pkt" });
+      this.layer.appendChild(node);
+    }
+    node.setAttribute("r", o.r || this.r);
+    node.setAttribute("fill", o.fill || "var(--accent-blue)");
+    node.setAttribute("opacity", o.opacity === undefined ? 1 : o.opacity);
+    node.style.display = "";
+    const f = new Flight(pathEl, {
+      speed: o.speed, from: o.from, node: node,
+      onArrive: function () { if (o.onArrive) o.onArrive(); },
+    });
+    f._node = node;
+    f.step(0); // seat the dot on its path at once, so it never flashes at the origin
+    this.live.push(f);
+    return f;
+  };
+  PacketPool.prototype.step = function (dt) {
+    for (let i = this.live.length - 1; i >= 0; i--) {
+      const f = this.live[i];
+      f.step(dt);
+      if (f.done) {
+        f._node.style.display = "none";
+        this.free.push(f._node);
+        this.live.splice(i, 1);
+      }
+    }
+  };
+  PacketPool.prototype.clear = function () {
+    for (const f of this.live) { f._node.style.display = "none"; this.free.push(f._node); }
+    this.live.length = 0;
+  };
+
+  // Deterministic PRNG so a reload tells the same story.
+  function rng(seed) {
+    let s = seed >>> 0 || 1;
+    return function () {
+      s ^= s << 13; s >>>= 0;
+      s ^= s >> 17;
+      s ^= s << 5; s >>>= 0;
+      return s / 4294967296;
+    };
+  }
+
+  /* -------------------------------------------------------------------- controls */
+
+  function button(label, onClick, opts) {
+    const o = opts || {};
+    const b = html("button", { class: "ctl", type: "button", text: label });
+    if (o.pressed !== undefined) b.setAttribute("aria-pressed", String(!!o.pressed));
+    b.addEventListener("click", () => onClick(b));
+    return b;
+  }
+
+  function slider(opts) {
+    const o = opts || {};
+    const input = html("input", {
+      type: "range", min: o.min, max: o.max, step: o.step || 1, value: o.value,
+      "aria-label": o.label || "value",
+    });
+    input.addEventListener("input", () => o.onInput(Number(input.value), input));
+    return input;
+  }
+
+  function readout(initial) {
+    const n = html("span", { class: "readout" });
+    n.innerHTML = initial || "";
+    return n;
+  }
+
+  function group(children) { return html("div", { class: "group" }, children); }
+  function label(str) { return html("span", { class: "label", text: str }); }
+
+  /* --------------------------------------------------------------------- figures */
+
+  const registry = [];
+  function register(fig) { registry.push(fig); }
+
+  function mountAll(root) {
+    registry.forEach((fig) => {
+      const section = html("section", { class: "figure", id: fig.id });
+      section.appendChild(html("h2", { text: fig.title }));
+      if (fig.lede) section.appendChild(html("p", { class: "lede", text: fig.lede }));
+
+      const stageEl = html("div", { class: "stage" });
+      const controls = html("div", { class: "controls" });
+      section.appendChild(stageEl);
+      root.appendChild(section);
+
+      let api = null;
+      try {
+        api = fig.mount(stageEl, controls, API);
+      } catch (err) {
+        stageEl.appendChild(html("p", { class: "caption", text: "This figure failed to load." }));
+        if (global.console) console.error("figure " + fig.id + " failed:", err);
+      }
+      if (controls.childNodes.length) stageEl.appendChild(controls);
+      if (fig.caption) section.appendChild(html("p", { class: "caption", text: fig.caption }));
+      if (api && api.step) Ticker.add(api.step, stageEl);
+    });
+  }
+
+  const API = {
+    el: el, html: html, stage: stage, text: text, box: box, defs: defs,
+    Ticker: Ticker, Flight: Flight, PacketPool: PacketPool, rng: rng,
+    button: button, slider: slider, readout: readout, group: group, label: label,
+    register: register, mountAll: mountAll,
+    reduced: reduced, SVGNS: SVGNS,
+  };
+
+  global.SIM = API;
+})(window);
+
+
+/* ---- batch ---- */
+/* One shard, one batch.
+ *
+ * A client, a leader and two backups; nothing else, because nothing else is being argued. The
+ * leader takes whatever has queued and sends it as one accept; the round is the real one — accept
+ * to every backup, accepted from a majority, commit to every backup, one reply — and the readout
+ * counts every dot that flew. */
+(function () {
+  var W = 900, H = 300;
+
+  SIM.register({
+    id: "batch",
+    title: "One shard, one batch",
+    lede: "Three replicas agree on an order. The leader lets a batch of requests share one round.",
+    caption:
+      "Turn batching off and every transaction pays for its own accept, accepted, commit and reply. " +
+      "Turn it on and raise the load: one accept carries the whole queue and the messages per " +
+      "transaction fall toward one. On the real cluster a batch holds eleven transactions on average, " +
+      "and the three shards commit about 3,100 transactions a second when a tenth of them cross " +
+      "shards, 7,800 when none do.",
+
+    mount: function (stageEl, controlsEl, X) {
+      var svg = X.stage(W, H,
+        "A client, a leader and two backups. Requests queue at the leader; one accept round carries " +
+        "the whole queue; counters under each replica show how many transactions it has executed.");
+      stageEl.appendChild(svg);
+
+      var gWire = X.el("g"), gNode = X.el("g"), gPkt = X.el("g");
+      svg.appendChild(gWire); svg.appendChild(gNode); svg.appendChild(gPkt);
+      var pool = new X.PacketPool(gPkt, { r: 3.5 });
+
+      var INK = "var(--ink)", FAINT = "var(--ink-faint)";
+      var BLUE = "var(--accent-blue)", GREEN = "var(--accent-green)";
+      var SPEED = X.reduced ? 220 : 380;
+
+      function wire(d) { var p = X.el("path", { d: d, class: "s-wire" }); gWire.appendChild(p); return p; }
+      function node(x, y, w, h, lbl, cls) {
+        var b = X.box(x, y, w, h, lbl, { labelClass: cls || "s-label" });
+        gNode.appendChild(b.g);
+        return b;
+      }
+      function counter(cx, y) {
+        var t = X.text(cx, y, "0", "s-mono", { "text-anchor": "middle" });
+        t.style.fontSize = "16px";
+        t.style.fill = FAINT;
+        gNode.appendChild(t);
+        return { el: t, n: 0 };
+      }
+
+      node(40, 130, 110, 40, "client");
+      node(420, 130, 120, 40, "n1 · leader");
+      node(720, 58, 100, 36, "n2", "s-mono");
+      node(720, 206, 100, 36, "n3", "s-mono");
+
+      var wReq = wire("M 150 142 H 420"), wRep = wire("M 420 158 H 150");
+      var a2 = wire("M 540 138 L 720 76"), r2 = wire("M 720 84 L 540 150");
+      var a3 = wire("M 540 162 L 720 224"), r3 = wire("M 720 216 L 540 150");
+
+      gNode.appendChild(X.text(285, 133, "request", "s-label-sm", { "text-anchor": "middle" }));
+      gNode.appendChild(X.text(285, 176, "reply", "s-label-sm", { "text-anchor": "middle" }));
+      gNode.appendChild(X.text(650, 104, "accept · accepted · commit", "s-label-sm", { "text-anchor": "middle" }));
+
+      var queueTxt = X.text(480, 118, "queued 0", "s-label-sm", { "text-anchor": "middle" });
+      gNode.appendChild(queueTxt);
+      var cL = counter(480, 200), c2 = counter(770, 118), c3 = counter(770, 266);
+      gNode.appendChild(X.text(480, 216, "executed", "s-label-sm", { "text-anchor": "middle" }));
+
+      /* ------------------------------------------------------------------ the model */
+
+      var load = 3, batching = true, queued = 0, inRound = false;
+      var acc = 0, msgs = 0, committed = 0;
+
+      function setCount(c, n) { c.n = n; c.el.textContent = String(n); c.el.style.fill = n ? INK : FAINT; }
+      function setQueue(n) { queued = n; queueTxt.textContent = "queued " + n; }
+      function fly(path, color, r, then) { pool.spawn(path, { speed: SPEED, fill: color, r: r, onArrive: then }); }
+      // A bigger dot is a bigger batch; the radius is the only chrome the batch gets.
+      function packetR(b) { return 3.5 + Math.min(5, (b - 1) * 0.6); }
+
+      function request() {
+        msgs++;
+        fly(wReq, BLUE, 3.5, function () { setQueue(queued + 1); });
+      }
+
+      function round() {
+        var b = batching ? queued : 1;
+        setQueue(queued - b);
+        inRound = true;
+        var votes = 0, done = false, r = packetR(b);
+        msgs += 2;
+        [[a2, r2], [a3, r3]].forEach(function (pair) {
+          fly(pair[0], BLUE, r, function () {
+            msgs++;
+            fly(pair[1], BLUE, r, function () {
+              votes++;
+              if (votes >= 1 && !done) { done = true; commit(b, r); } // leader + one backup is a majority of three
+            });
+          });
+        });
+      }
+
+      function commit(b, r) {
+        setCount(cL, cL.n + b);
+        msgs += 3;
+        fly(a2, INK, r, function () { setCount(c2, c2.n + b); });
+        fly(a3, INK, r, function () { setCount(c3, c3.n + b); });
+        fly(wRep, GREEN, r, function () { committed += b; report(); });
+        inRound = false; // the next round may start while the reply is still in flight
+      }
+
+      /* -------------------------------------------------------------------- controls */
+
+      var out = X.readout("messages per transaction <b>–</b> · committed <b>0</b>");
+      function report() {
+        out.innerHTML = "messages per transaction <b>" + (committed ? (msgs / committed).toFixed(1) : "–") +
+          "</b> · committed <b>" + committed + "</b>";
+      }
+
+      var loadOut = X.readout("<b>3</b> per second");
+      controlsEl.appendChild(X.group([
+        X.label("offered load"),
+        X.slider({ min: 1, max: 12, step: 1, value: 3, label: "offered load", onInput: function (v) {
+          load = v; loadOut.innerHTML = "<b>" + v + "</b> per second";
+        } }),
+        loadOut,
+      ]));
+
+      var bOn, bOff;
+      function setBatching(v) {
+        batching = v;
+        bOn.setAttribute("aria-pressed", String(v));
+        bOff.setAttribute("aria-pressed", String(!v));
+        msgs = 0; committed = 0; report();
+      }
+      bOn = X.button("on", function () { setBatching(true); }, { pressed: true });
+      bOff = X.button("off", function () { setBatching(false); }, { pressed: false });
+      controlsEl.appendChild(X.group([X.label("batching"), bOn, bOff]));
+      controlsEl.appendChild(out);
+
+      return {
+        step: function (dt) {
+          pool.step(dt);
+          acc += dt * load;
+          while (acc >= 1) { acc -= 1; request(); }
+          if (!inRound && queued > 0) round();
+        },
+      };
+    },
+  });
+})();
+
+
+/* ---- twopc ---- */
+/* A transfer across two shards.
+ *
+ * Two shards drawn small, one account in each, a padlock that appears while an account is held.
+ * Each consensus round is drawn as the real three-replica exchange; the transfer either commits on
+ * both sides or the coordinator undoes its own debit from the write-ahead log. */
+(function () {
+  var W = 900, H = 330;
+
+  SIM.register({
+    id: "twopc",
+    title: "A transfer across two shards",
+    lede: "A transfer between shards commits on both sides or on neither.",
+    caption:
+      "The coordinator locks the sender and debits it in a consensus round of its own before asking " +
+      "the other shard. The participant locks the receiver, credits it, and answers prepared; a second " +
+      "round on each side makes the change final and releases the locks. If the receiver is already " +
+      "held, the participant answers abort and the coordinator restores the sender from its " +
+      "write-ahead log in a round of its own. Locked balances are provisional, which is why a read " +
+      "waits for the lock: whenever nothing is locked, A + B is 20.",
+
+    mount: function (stageEl, controlsEl, X) {
+      var svg = X.stage(W, H,
+        "A client and two shards of three replicas. Account A lives in the first shard, B in the " +
+        "second. Padlocks show held accounts; balances turn amber while provisional.");
+      stageEl.appendChild(svg);
+
+      var gWire = X.el("g"), gNode = X.el("g"), gPkt = X.el("g");
+      svg.appendChild(gWire); svg.appendChild(gNode); svg.appendChild(gPkt);
+      var pool = new X.PacketPool(gPkt, { r: 3.5 });
+
+      var INK = "var(--ink)", BLUE = "var(--accent-blue)", GREEN = "var(--accent-green)";
+      var RED = "var(--accent-red)", AMBER = "var(--accent-amber)";
+      var speedMul = 1;
+      function SPEED() { return (X.reduced ? 200 : 340) * speedMul; }
+      var BEAT = 0.45;
+
+      function wire(d) { var p = X.el("path", { d: d, class: "s-wire" }); gWire.appendChild(p); return p; }
+      function node(x, y, w, h, lbl, cls) {
+        var b = X.box(x, y, w, h, lbl, { labelClass: cls || "s-label" });
+        gNode.appendChild(b.g);
+        return b;
+      }
+      function lockGlyph(cx, y) {
+        var g = X.el("g", { class: "s-lock" });
+        g.appendChild(X.el("rect", { x: cx - 5, y: y + 4, width: 10, height: 8, rx: 1 }));
+        g.appendChild(X.el("path", { d: "M " + (cx - 3) + " " + (y + 4) + " v -2 a 3 3 0 0 1 6 0 v 2" }));
+        g.style.display = "none";
+        gNode.appendChild(g);
+        return g;
+      }
+
+      // A shard: leader below, two backups above, one account beneath. x is the leader's left edge.
+      function shard(x, names, title, acct) {
+        var S = { name: acct, bal: 10 };
+        gNode.appendChild(X.text(x + 60, 40, title, "s-label-sm", { "text-anchor": "middle" }));
+        node(x, 150, 120, 40, names[0] + " · leader");
+        node(x - 20, 60, 70, 28, names[1], "s-mono");
+        node(x + 70, 60, 70, 28, names[2], "s-mono");
+        S.a1 = wire("M " + (x + 26) + " 150 L " + (x + 11) + " 88");
+        S.r1 = wire("M " + (x + 21) + " 88 L " + (x + 36) + " 150");
+        S.a2 = wire("M " + (x + 94) + " 150 L " + (x + 109) + " 88");
+        S.r2 = wire("M " + (x + 99) + " 88 L " + (x + 84) + " 150");
+        S.txt = X.text(x + 60, 254, acct + "  10", "s-label", { "text-anchor": "middle" });
+        S.txt.style.fontSize = "15px";
+        gNode.appendChild(S.txt);
+        S.lock = lockGlyph(x + 98, 240);
+        S.held = false;
+        return S;
+      }
+
+      node(30, 150, 90, 40, "client");
+      var S1 = shard(250, ["n1", "n2", "n3"], "shard 1 · accounts 1–3000", "A");
+      var S2 = shard(620, ["n4", "n5", "n6"], "shard 2 · accounts 3001–6000", "B");
+
+      var wReq = wire("M 120 162 H 250"), wRep = wire("M 250 178 H 120");
+      var wPrep = wire("M 370 162 H 620"), wBack = wire("M 620 178 H 370");
+      gNode.appendChild(X.text(495, 152, "prepare · commit · abort", "s-label-sm", { "text-anchor": "middle" }));
+      gNode.appendChild(X.text(495, 196, "prepared · abort", "s-label-sm", { "text-anchor": "middle" }));
+      gNode.appendChild(X.text(185, 152, "request", "s-label-sm", { "text-anchor": "middle" }));
+      gNode.appendChild(X.text(185, 196, "reply", "s-label-sm", { "text-anchor": "middle" }));
+
+      /* ------------------------------------------------------------------ primitives */
+
+      function showBal(S, color) { S.txt.textContent = S.name + "  " + S.bal; S.txt.style.fill = color || INK; }
+      function setLock(S, on, red) {
+        S.held = !!on;
+        S.lock.style.display = on ? "" : "none";
+        S.lock.setAttribute("class", "s-lock" + (red ? " s-lock-red" : ""));
+        reportSum();
+      }
+      function fly(path, color, then) { pool.spawn(path, { speed: SPEED(), fill: color, r: 3.5, onArrive: then }); }
+
+      // One Multi-Paxos instance inside a shard: accept to both backups, the first accepted makes a
+      // majority, then commit to both. `then` runs once both commits have landed.
+      function paxos(S, color, then) {
+        var votes = 0, decided = false, landed = 0;
+        function commitRound() {
+          [S.a1, S.a2].forEach(function (p) {
+            fly(p, INK, function () { if (++landed === 2) then(); });
+          });
+        }
+        [[S.a1, S.r1], [S.a2, S.r2]].forEach(function (pair) {
+          fly(pair[0], color, function () {
+            fly(pair[1], color, function () {
+              if (++votes >= 1 && !decided) { decided = true; commitRound(); }
+            });
+          });
+        });
+      }
+
+      var hold = 0, after = null;
+      function pause(secs, then) { hold = secs; after = then; }
+
+      /* -------------------------------------------------------------------- controls */
+
+      var busy = false, last = "–";
+      var out = X.readout("");
+      function reportSum() {
+        var sum = (S1.held || S2.held) ? "–, an account is held" : String(S1.bal + S2.bal);
+        out.innerHTML = "A + B = <b>" + sum + "</b> · last transfer <b>" + last + "</b>";
+      }
+      function outcome(s) { last = s; reportSum(); }
+
+      /* ---------------------------------------------------------------------- runs */
+
+      function run(conflict) {
+        if (busy) return;
+        busy = true;
+        outcome("in progress");
+        if (conflict) setLock(S2, true, true); // B is held by another transfer
+        fly(wReq, BLUE, function () {
+          if (S1.bal < 3) {
+            // The coordinator checks the balance in its prepare round; nothing else moves.
+            setLock(S1, true, false);
+            paxos(S1, BLUE, function () {
+              setLock(S1, false);
+              fly(wRep, RED, function () { outcome("failed, insufficient balance"); busy = false; });
+            });
+            return;
+          }
+          setLock(S1, true, false);
+          paxos(S1, BLUE, function () {
+            S1.bal -= 3; showBal(S1, AMBER);
+            fly(wPrep, BLUE, function () {
+              if (conflict) {
+                pause(BEAT, function () { fly(wBack, RED, abortPath); });
+              } else {
+                setLock(S2, true, false);
+                paxos(S2, BLUE, function () {
+                  S2.bal += 3; showBal(S2, AMBER);
+                  fly(wBack, GREEN, commitPath);
+                });
+              }
+            });
+          });
+        });
+      }
+
+      function commitPath() {
+        paxos(S1, GREEN, function () {
+          showBal(S1, INK); setLock(S1, false);
+          fly(wPrep, GREEN, function () {
+            paxos(S2, GREEN, function () { showBal(S2, INK); setLock(S2, false); });
+          });
+          fly(wRep, GREEN, function () { outcome("committed"); busy = false; });
+        });
+      }
+
+      function abortPath() {
+        paxos(S1, RED, function () {
+          S1.bal += 3; showBal(S1, INK); setLock(S1, false); // restored from the write-ahead log
+          fly(wPrep, RED, function () {
+            pause(BEAT, function () { setLock(S2, false); });
+          });
+          fly(wRep, RED, function () { outcome("aborted, A restored from the write-ahead log"); busy = false; });
+        });
+      }
+
+      function reset() {
+        if (busy) return;
+        S1.bal = 10; S2.bal = 10; showBal(S1); showBal(S2);
+        setLock(S1, false); setLock(S2, false);
+        outcome("–");
+      }
+
+      controlsEl.appendChild(X.group([
+        X.button("transfer 3 from A to B", function () { run(false); }),
+        X.button("transfer while B is held", function () { run(true); }),
+        X.button("reset balances", reset),
+      ]));
+      var spOut = X.readout("<b>1×</b>");
+      controlsEl.appendChild(X.group([
+        X.label("speed"),
+        X.slider({ min: 0.5, max: 2.5, step: 0.5, value: 1, label: "speed", onInput: function (v) {
+          speedMul = v; spOut.innerHTML = "<b>" + v + "×</b>";
+        } }),
+        spOut,
+      ]));
+      controlsEl.appendChild(out);
+      reportSum();
+
+      pause(0.6, function () { run(false); });
+
+      return {
+        step: function (dt) {
+          pool.step(dt);
+          if (hold > 0) {
+            hold -= dt;
+            if (hold <= 0) { hold = 0; var a = after; after = null; if (a) a(); }
+          }
+        },
+      };
+    },
+  });
+})();
+
+
+/* ---- failover ---- */
+/* Killing the leader.
+ *
+ * One shard, real time. The timers are the protocol's own: 400 to 700 milliseconds of silence,
+ * drawn as a bar draining under each backup, and heartbeats refill them. The election is the real
+ * exchange — prepare, promise from a majority, new view — and the client's retry is the real one:
+ * when its own timer expires it re-sends to every node in the shard. */
+(function () {
+  var W = 900, H = 300;
+
+  SIM.register({
+    id: "failover",
+    title: "Killing the leader",
+    lede: "A backup that stops hearing from its leader starts an election. The client notices only when its own timer runs out.",
+    caption:
+      "Heartbeats keep each backup's timer full. Kill the leader and the timers drain at their own " +
+      "random pace between 0.4 and 0.7 seconds; the first to empty asks the other for a promise and " +
+      "announces the new view. Nothing in flight is lost: when the client's own timer expires it " +
+      "re-sends to every node in the shard, so the gap it sees is its timeout, not the election. On the " +
+      "real cluster elections took 514 to 668 ms and every one of about 1,100 in-flight transfers " +
+      "committed.",
+
+    mount: function (stageEl, controlsEl, X) {
+      var svg = X.stage(W, H,
+        "A client and three replicas. A bar under each backup drains while it hears nothing from the " +
+        "leader; heartbeats refill it. Killing the leader starts an election between the backups.");
+      stageEl.appendChild(svg);
+
+      var gWire = X.el("g"), gNode = X.el("g"), gPkt = X.el("g");
+      svg.appendChild(gWire); svg.appendChild(gNode); svg.appendChild(gPkt);
+      var pool = new X.PacketPool(gPkt, { r: 3.5 });
+
+      var FAINT = "var(--ink-faint)", BLUE = "var(--accent-blue)";
+      var GREEN = "var(--accent-green)", AMBER = "var(--accent-amber)";
+      var SPEED = X.reduced ? 450 : 750; // fast dots: the timers, not the flights, are the point
+      var HEARTBEAT = 0.25, T_MIN = 0.4, T_MAX = 0.7, GAP_AFTER_REPLY = 0.35;
+
+      function wire(d) { var p = X.el("path", { d: d, class: "s-wire" }); gWire.appendChild(p); return p; }
+      function node(x, y, w, h, lbl, cls) {
+        var b = X.box(x, y, w, h, lbl, { labelClass: cls || "s-label" });
+        gNode.appendChild(b.g);
+        return b;
+      }
+
+      node(40, 130, 110, 40, "client");
+      var CY = [68, 150, 232];
+      var N = [0, 1, 2].map(function (i) { return node(430, CY[i] - 18, 110, 36, "n" + (i + 1), "s-mono"); });
+
+      var wTo = [], wFrom = [], barBg = [], bar = [], tag = [];
+      [0, 1, 2].forEach(function (i) {
+        wTo[i] = wire("M 150 150 L 430 " + CY[i]);
+        wFrom[i] = wire("M 430 " + CY[i] + " L 150 150");
+        barBg[i] = X.el("rect", { x: 430, y: CY[i] + 24, width: 110, height: 2, class: "s-bar" });
+        bar[i] = X.el("rect", { x: 430, y: CY[i] + 24, width: 110, height: 2, class: "s-bar-live" });
+        gNode.appendChild(barBg[i]); gNode.appendChild(bar[i]);
+        tag[i] = X.text(420, CY[i] + 4, "leader", "s-label-sm", { "text-anchor": "end" });
+        tag[i].style.display = "none";
+        gNode.appendChild(tag[i]);
+      });
+      var link = {};
+      function setLink(i, j, d, dr) { link[i + "-" + j] = wire(d); link[j + "-" + i] = wire(dr); }
+      setLink(0, 1, "M 485 86 V 132", "M 485 132 V 86");
+      setLink(1, 2, "M 485 168 V 214", "M 485 214 V 168");
+      setLink(0, 2, "M 540 68 C 640 68, 640 232, 540 232", "M 540 232 C 640 232, 640 68, 540 68");
+      gNode.appendChild(X.text(600, 154, "heartbeat · accept · election", "s-label-sm"));
+      gNode.appendChild(X.text(285, 132, "request", "s-label-sm", { "text-anchor": "middle" }));
+
+      /* ------------------------------------------------------------------ the model */
+
+      var rand = X.rng(23);
+      var t = 0;
+      var alive = [true, true, true];
+      var leader = 0, term = 1;
+      var promised = [1, 1, 1], candidate = [false, false, false], candUntil = [0, 0, 0];
+      var lastHeard = [0, 0, 0], timeout = [0, 0, 0], lastSent = 0;
+      var known = 0;                    // the node the client believes is leader
+      var held = [null, null, null];    // a request a backup holds until it knows a leader
+      var seen = {};                    // request ids the current leader has already sequenced
+      var pending = null, nextAt = 0.5, reqSeq = 0;
+      var committed = 0, retryAfter = 5;
+      var killedAt = null, electedAt = null, lastReply = null, firstAfter = null;
+
+      function newTimeout(i) { timeout[i] = T_MIN + (T_MAX - T_MIN) * rand(); }
+      [0, 1, 2].forEach(newTimeout);
+
+      function fly(path, color, r, then) { pool.spawn(path, { speed: SPEED, fill: color, r: r, onArrive: then }); }
+      function paintLeader() {
+        [0, 1, 2].forEach(function (i) { tag[i].style.display = i === leader ? "" : "none"; });
+      }
+
+      // Leader side: one consensus round (accept to every live backup, one accepted is a majority
+      // of three), then the reply.
+      function consensus(L, id) {
+        if (seen[id]) return; // the same request forwarded by two backups runs once
+        seen[id] = true;
+        var votes = 0, decided = false, backups = [0, 1, 2].filter(function (j) { return j !== L && alive[j]; });
+        lastSent = t;
+        backups.forEach(function (j) {
+          fly(link[L + "-" + j], BLUE, 3.5, function () {
+            if (!alive[j]) return;
+            lastHeard[j] = t;
+            fly(link[j + "-" + L], BLUE, 3.5, function () {
+              if (!alive[L] || leader !== L) return;
+              if (++votes >= 1 && !decided) { decided = true; reply(L, id); }
+            });
+          });
+        });
+      }
+
+      function reply(L, id) {
+        fly(wFrom[L], GREEN, 3.5, function () {
+          if (!pending || pending.id !== id) return; // a late reply to a request already answered
+          pending = null;
+          committed++;
+          known = L;
+          if (killedAt !== null && firstAfter === null) firstAfter = t;
+          lastReply = t;
+          nextAt = t + GAP_AFTER_REPLY;
+          report();
+        });
+      }
+
+      function forward(i, id) {
+        fly(link[i + "-" + leader], AMBER, 3, function () { if (leader >= 0 && alive[leader]) consensus(leader, id); });
+      }
+      function arrive(i, id) {
+        if (!alive[i]) return;
+        if (leader === i) consensus(i, id);
+        else if (leader >= 0 && alive[leader]) forward(i, id); // a backup forwards to the leader it knows
+        else held[i] = id;                                     // no leader yet: hold it, as the nodes do
+      }
+      function releaseHeld(i) {
+        if (held[i] === null || !alive[i] || leader < 0) return;
+        var id = held[i]; held[i] = null;
+        if (leader === i) consensus(i, id); else forward(i, id);
+      }
+
+      function send(multicast) {
+        var id = pending.id;
+        if (multicast) {
+          [0, 1, 2].forEach(function (j) { if (alive[j]) fly(wTo[j], BLUE, 3.5, function () { arrive(j, id); }); });
+        } else {
+          fly(wTo[known], BLUE, 3.5, function () { arrive(known, id); });
+        }
+        pending.deadline = t + retryAfter;
+      }
+
+      function startElection(i) {
+        term++;
+        var myTerm = term;
+        candidate[i] = true; candUntil[i] = t + 1.0;
+        promised[i] = myTerm; lastHeard[i] = t; newTimeout(i);
+        var votes = 0;
+        [0, 1, 2].forEach(function (j) {
+          if (j === i || !alive[j]) return;
+          fly(link[i + "-" + j], AMBER, 3.5, function () {            // prepare
+            if (!alive[j] || promised[j] >= myTerm) return;
+            promised[j] = myTerm; lastHeard[j] = t; newTimeout(j);
+            fly(link[j + "-" + i], AMBER, 3.5, function () {          // promise
+              if (!alive[i] || !candidate[i]) return;
+              if (++votes >= 1) becomeLeader(i, myTerm);
+            });
+          });
+        });
+      }
+
+      function becomeLeader(i, myTerm) {
+        if (leader === i) return;
+        candidate[i] = false;
+        leader = i; lastSent = t; seen = {};
+        if (killedAt !== null && electedAt === null) electedAt = t;
+        paintLeader(); report();
+        releaseHeld(i);
+        [0, 1, 2].forEach(function (j) {
+          if (j === i || !alive[j]) return;
+          fly(link[i + "-" + j], AMBER, 3.5, function () {            // new view
+            if (!alive[j]) return;
+            promised[j] = Math.max(promised[j], myTerm);
+            lastHeard[j] = t; candidate[j] = false; newTimeout(j);
+            releaseHeld(j);
+          });
+        });
+      }
+
+      /* -------------------------------------------------------------------- controls */
+
+      var out = X.readout("");
+      function fmt(s) { return s === null ? "–" : s.toFixed(2) + " s"; }
+      function report() {
+        var election = (killedAt !== null && electedAt !== null) ? electedAt - killedAt : null;
+        var gap = (killedAt !== null && firstAfter !== null && lastReplyBefore !== null && firstAfter > killedAt)
+          ? firstAfter - lastReplyBefore : null;
+        out.innerHTML = "election <b>" + fmt(election) + "</b> · gap the client saw <b>" + fmt(gap) +
+          "</b> · committed <b>" + committed + "</b>";
+      }
+      var lastReplyBefore = null;
+
+      var killBtn = X.button("kill the leader", function () {
+        if (leader < 0) return;
+        var L = leader;
+        alive[L] = false;
+        N[L].rect.setAttribute("class", "s-node s-dead");
+        N[L].g.setAttribute("class", "s-muted");
+        leader = -1; held[L] = null;
+        killedAt = t; electedAt = null; firstAfter = null; lastReplyBefore = lastReply;
+        paintLeader(); report();
+        recoverBtn.disabled = false;
+      });
+      var recoverBtn = X.button("recover", function () {
+        [0, 1, 2].forEach(function (i) {
+          if (alive[i]) return;
+          alive[i] = true;
+          N[i].rect.setAttribute("class", "s-node");
+          N[i].g.setAttribute("class", "");
+          lastHeard[i] = t; promised[i] = term; candidate[i] = false; newTimeout(i);
+        });
+        recoverBtn.disabled = true;
+      });
+      recoverBtn.disabled = true;
+      controlsEl.appendChild(X.group([killBtn, recoverBtn]));
+
+      var b1, b5;
+      function setRetry(v) {
+        retryAfter = v;
+        b1.setAttribute("aria-pressed", String(v === 1));
+        b5.setAttribute("aria-pressed", String(v === 5));
+      }
+      b1 = X.button("1 s", function () { setRetry(1); }, { pressed: false });
+      b5 = X.button("5 s", function () { setRetry(5); }, { pressed: true });
+      controlsEl.appendChild(X.group([X.label("client retries after"), b1, b5]));
+      controlsEl.appendChild(out);
+      paintLeader(); report();
+
+      return {
+        step: function (dt) {
+          t += dt;
+          pool.step(dt);
+
+          // client
+          if (!pending && t >= nextAt) {
+            pending = { id: ++reqSeq, sentAt: t, deadline: 0 };
+            send(false);
+          } else if (pending && t >= pending.deadline) {
+            send(true); // timer expired: re-send to every node in the shard
+          }
+
+          // leader heartbeats when it has been quiet
+          if (leader >= 0 && alive[leader]) {
+            lastHeard[leader] = t;
+            if (t - lastSent >= HEARTBEAT) {
+              lastSent = t;
+              [0, 1, 2].forEach(function (j) {
+                if (j === leader || !alive[j]) return;
+                fly(link[leader + "-" + j], FAINT, 2, function () { if (alive[j]) lastHeard[j] = t; });
+              });
+            }
+          }
+
+          // backups: timers drain in silence; an empty one starts an election
+          [0, 1, 2].forEach(function (i) {
+            if (!alive[i]) { bar[i].setAttribute("width", 0); return; }
+            var left = Math.max(0, 1 - (t - lastHeard[i]) / timeout[i]);
+            bar[i].setAttribute("width", (110 * left).toFixed(1));
+            if (i !== leader && left <= 0 && !candidate[i]) startElection(i);
+            if (candidate[i] && t > candUntil[i]) { candidate[i] = false; lastHeard[i] = t; }
+          });
+        },
+      };
+    },
+  });
+})();
+
+
+SIM.mountAll(document.getElementById("figures"));
+</script>
+</body>
+</html>
